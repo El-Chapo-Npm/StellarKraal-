@@ -4,6 +4,7 @@ import { config } from '../config';
 import { auditMiddleware } from '../middleware/audit';
 import { writeLimiter } from '../middleware/rateLimit';
 import { timeoutMiddleware } from '../middleware/timeout';
+import { idempotencyMiddleware } from '../middleware/idempotency';
 import { asyncHandler } from '../utils/asyncHandler';
 import { submitLoanRepayment } from '../services/repaymentService';
 
@@ -75,6 +76,7 @@ loanRepaymentRouter.post(
   auditMiddleware,
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
   writeLimiter,
+  idempotencyMiddleware({ required: true }),
   asyncHandler(async (req: Request, res: Response) => {
     const signedXdr = req.body.signedXdr;
     if (!signedXdr || typeof signedXdr !== 'string') {

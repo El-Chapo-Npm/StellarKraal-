@@ -1,6 +1,177 @@
 export const FREIGHTER_INSTALL_URL = "https://www.freighter.app/";
 
 /**
+ * Shared adapter contract implemented by every supported wallet. The UI and
+ * hooks only talk to this interface so new wallets can be added without
+ * touching call sites.
+ */
+export interface WalletAdapter {
+  /** Stable identifier used for selection and persistence. */
+  readonly id: WalletId;
+  /** Human readable name shown in the wallet picker. */
+  readonly name: string;
+  /** Where to send users when the wallet is not installed. */
+  readonly installUrl: string;
+  /** Whether the wallet can be used in the current environment. */
+  isAvailable: () => Promise<boolean>;
+  /** Requests access and resolves with the connected public key. */
+  connect: () => Promise<string>;
+  /** Clears the active session for this wallet. */
+  disconnect: () => Promise<void>;
+  /** Returns the currently connected public key, if any. */
+  getPublicKey: () => Promise<string | null>;
+  /** Signs a transaction XDR and returns the signed XDR. */
+  signTransaction: (xdr: string, opts?: { network?: string }) => Promise<string>;
+}
+
+export type WalletId = "freighter" | "xbull" | "albedo" | "lobstr";
+
+export interface WalletDescriptor {
+  id: WalletId;
+  name: string;
+  installUrl: string;
+}
+
+export const SUPPORTED_WALLETS: WalletDescriptor[] = [
+  { id: "freighter", name: "Freighter", installUrl: FREIGHTER_INSTALL_URL },
+  { id: "xbull", name: "xBull", installUrl: "https://xbull.app/" },
+  { id: "albedo", name: "Albedo", installUrl: "https://albedo.link/" },
+  { id: "lobstr", name: "Lobstr", installUrl: "https://lobstr.co/" },
+];
+
+/**
+ * Minimal surface of the Stellar Wallets Kit we depend on. The kit is loaded
+ * lazily so it stays out of the initial bundle and can be mocked in tests.
+ */
+export interface StellarWalletsKitLike {
+  setWallet?: (id: string) => void;
+  openModal?: (opts?: unknown) => Promise<void>;
+  getPublicKey: () => Promise<unknown>;
+  signTransaction?: (xdr: string, opts?: unknown) => Promise<unknown>;
+  disconnect?: () => Promise<void>;
+}
+
+let kitModulePromise: Promise<StellarWalletsKitLike | null> | null = null;
+
+/**
+ * Dynamically imports Stellar Wallets Kit. Returns null when the module is
+ * unavailable (SSR, not installed, or a transient failure).
+ */
+export async function loadStellarWalletsKit(): Promise<StellarWalletsKitLike | null> {
+  if (typeof window === "undefined") return null;
+  if (!kitModulePromise) {
+    kitModulePromise = import("@creit.tech/stellar-wallets-kit")
+      .then((mod) => {
+        const candidate = mod as unknown as {
+          StellarWalletsKit?: StellarWalletsKitLike;
+          default?: StellarWalletsKitLike;
+        };
+        return candidate.StellarWalletsKit ?? candidate.default ?? (mod as unknown as StellarWalletsKitLike);
+      })
+      .catch(() => {
+        kitModulePromise = null;
+        return null;
+      });
+  }
+  return kitModulePromise;
+}
+
+function extractPublicKey(value: unknown): string | null {
+  if (typeof value === "string") return value || null;
+  if (value && typeof value === "object") {
+    const key = (value as { publicKey?: unknown; address?: unknown }).publicKey ??
+      (value as { address?: unknown }).address;
+    if (typeof key === "string" && key) return key;
+  }
+  return null;
+}
+
+function extractSignedXdr(value: unknown): string | null {
+  if (typeof value === "string") return value || null;
+  if (value && typeof value === "object") {
+    const signed = (value as { signedTxXdr?: unknown; signedXDR?: unknown }).signedTxXdr ??
+      (value as { signedXDR?: unknown }).signedXDR;
+    if (typeof signed === "string" && signed) return signed;
+  }
+  return null;
+}
+
+function createKitAdapter(descriptor: WalletDescriptor): WalletAdapter {
+  const { id, name, installUrl } = descriptor;
+
+  return {
+    id,
+    name,
+    installUrl,
+    async isAvailable() {
+      const kit = await loadStellarWalletsKit();
+      return Boolean(kit);
+    },
+    async connect() {
+      const kit = await loadStellarWalletsKit();
+      if (!kit) {
+        throw new Error(`${name} is not available. Install the wallet or try again later.`);
+      }
+      if (typeof kit.setWallet === "function") {
+        kit.setWallet(id);
+      }
+      const publicKey = await kit.getPublicKey();
+      const address = extractPublicKey(publicKey);
+      if (!address) {
+        throw new Error(`Unable to retrieve your ${name} address.`);
+      }
+      return address;
+    },
+    async disconnect() {
+      const kit = await loadStellarWalletsKit();
+      if (kit && typeof kit.disconnect === "function") {
+        await kit.disconnect();
+      }
+    },
+    async getPublicKey() {
+      const kit = await loadStellarWalletsKit();
+      if (!kit) return null;
+      try {
+        if (typeof kit.setWallet === "function") {
+          kit.setWallet(id);
+        }
+        return extractPublicKey(await kit.getPublicKey());
+      } catch {
+        return null;
+      }
+    },
+    async signTransaction(xdr: string, opts?: { network?: string }) {
+      const kit = await loadStellarWalletsKit();
+      if (!kit || typeof kit.signTransaction !== "function") {
+        throw new Error(`${name} cannot sign transactions right now.`);
+      }
+      if (typeof kit.setWallet === "function") {
+        kit.setWallet(id);
+      }
+      const signed = await kit.signTransaction(xdr, opts);
+      const signedXdr = extractSignedXdr(signed);
+      if (!signedXdr) {
+        throw new Error(`${name} did not return a signed transaction.`);
+      }
+      return signedXdr;
+    },
+  };
+}
+
+export const walletAdapters: Record<WalletId, WalletAdapter> = {
+  freighter: createKitAdapter(SUPPORTED_WALLETS[0]),
+  xbull: createKitAdapter(SUPPORTED_WALLETS[1]),
+  albedo: createKitAdapter(SUPPORTED_WALLETS[2]),
+  lobstr: createKitAdapter(SUPPORTED_WALLETS[3]),
+};
+
+export const walletList: WalletAdapter[] = SUPPORTED_WALLETS.map((w) => walletAdapters[w.id]);
+
+export function getWalletAdapter(id: WalletId): WalletAdapter {
+  return walletAdapters[id];
+}
+
+/**
  * Shape of the subset of the Freighter API we rely on. The SDK is loaded
  * lazily so it is not part of the initial bundle.
  */

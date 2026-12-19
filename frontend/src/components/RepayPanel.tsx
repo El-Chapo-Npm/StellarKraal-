@@ -13,6 +13,7 @@ import { useToast } from "@/components/toast";
 import { useNetworkMismatch } from "@/hooks/useNetworkMismatch";
 import { useTransactionStatus } from "@/hooks/useTransactionStatus";
 import TransactionProgress from "@/components/TransactionProgress";
+import { useI18n } from "@/contexts/I18nContext";
 
 interface Props {
   walletAddress: string;
@@ -76,6 +77,7 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
     healthFactor: number | null;
   }>({ outstanding: null, minimumRepayment: null, healthFactor: null });
   const [loadingDetails, setLoadingDetails] = useState(false);
+  const { t } = useI18n();
 =======
   /**
    * `submitting` tracks whether a repayment request is in-flight.
@@ -151,15 +153,15 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
   function requestConfirmation() {
     if (submitting) return;
     if (!loanId || repayAmount <= 0) {
-      toast.error("Enter a loan ID and a repayment amount.");
+      toast.error(t("repay.errors.enterLoanAndAmount"));
       return;
     }
     if (belowMinimum) {
-      toast.error("Amount is below the minimum repayment.");
+      toast.error(t("repay.errors.belowMinimum"));
       return;
     }
     if (exceedsOutstanding) {
-      toast.error("Amount exceeds the outstanding balance.");
+      toast.error(t("repay.errors.exceedsOutstanding"));
       return;
     }
     setConfirming(true);
@@ -234,12 +236,15 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
     if (status === "confirmed") {
       const repaidAmount = amount;
       const repaidLoanId = loanId;
-      toast.success("Repayment submitted successfully!", {
+      toast.success(t("repay.success.title"), {
         description: repaidAmount
-          ? `${repaidAmount} stroops repaid on loan #${repaidLoanId}.`
-          : `Repayment confirmed for loan #${repaidLoanId}.`,
+          ? t("repay.success.descriptionWithAmount", {
+              amount: repaidAmount,
+              loanId: repaidLoanId,
+            })
+          : t("repay.success.description", { loanId: repaidLoanId }),
         action: {
-          label: "View loan",
+          label: t("repay.success.viewLoan"),
           onClick: () => router.push(`/loans/${repaidLoanId}`),
         },
       });
@@ -248,12 +253,14 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
       setMode("partial");
       setLoanDetails({ outstanding: null, minimumRepayment: null, healthFactor: null });
     } else if (status === "failed") {
-      const msg = errorCode ? `Transaction failed: ${errorCode}` : 'Transaction failed';
+      const msg = errorCode
+        ? t("repay.failed.withCode", { code: errorCode })
+        : t("repay.failed.title");
       setPendingError(msg);
       toast.error(msg, {
-        description: "Your repayment was not completed. Please try again.",
+        description: t("repay.failed.description"),
         action: {
-          label: "Retry",
+          label: t("common.retry"),
           onClick: () => {
             void repay();
           },
@@ -279,30 +286,30 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
     <>
       <Card
         className="mb-4"
-        header={<h2 className={`text-xl font-semibold ${colors.text.primary}`}>Repay Loan</h2>}
+        header={<h2 className={`text-xl font-semibold ${colors.text.primary}`}>{t("repay.title")}</h2>}
       >
         <div className="space-y-3 pb-4">
           <input
             className={`w-full ${colors.form.input} rounded-lg px-3 py-2 ${colors.text.primary} ${colors.form.placeholder}`}
-            placeholder="Loan ID"
+            placeholder={t("repay.form.loanIdPlaceholder")}
             value={loanId}
             onChange={(e) => setLoanId(e.target.value)}
             type="number"
             disabled={submitting}
-            aria-label="Loan ID"
+            aria-label={t("repay.form.loanIdLabel")}
           />
           {/* Outstanding balance & minimum repayment — prominently displayed */}
           <div className="grid grid-cols-2 gap-3" aria-live="polite">
             <div className={`rounded-lg px-3 py-2 ${colors.form.input}`}>
-              <p className={`text-xs ${colors.text.secondary}`}>Outstanding balance</p>
+              <p className={`text-xs ${colors.text.secondary}`}>{t("repay.form.outstandingBalance")}</p>
               <p className={`text-sm font-semibold ${colors.text.primary}`}>
-                {loadingDetails ? "Loading…" : formatStroops(loanDetails.outstanding)}
+                {loadingDetails ? t("common.loading") : formatStroops(loanDetails.outstanding)}
               </p>
             </div>
             <div className={`rounded-lg px-3 py-2 ${colors.form.input}`}>
-              <p className={`text-xs ${colors.text.secondary}`}>Minimum repayment</p>
+              <p className={`text-xs ${colors.text.secondary}`}>{t("repay.form.minimumRepayment")}</p>
               <p className={`text-sm font-semibold ${colors.text.primary}`}>
-                {loadingDetails ? "Loading…" : formatStroops(loanDetails.minimumRepayment)}
+                {loadingDetails ? t("common.loading") : formatStroops(loanDetails.minimumRepayment)}
               </p>
             </div>
           </div>
@@ -311,7 +318,7 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
           <div
             className="grid grid-cols-2 gap-2"
             role="radiogroup"
-            aria-label="Repayment type"
+            aria-label={t("repay.form.typeLabel")}
           >
             <button
               type="button"
@@ -325,7 +332,7 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
                   : `${colors.form.input} ${colors.text.primary}`
               }`}
             >
-              Partial repayment
+              {t("repay.mode.partial")}
             </button>
             <button
               type="button"
@@ -339,13 +346,13 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
                   : `${colors.form.input} ${colors.text.primary}`
               }`}
             >
-              Full repayment
+              {t("repay.mode.full")}
             </button>
           </div>
 
           <input
             className={`w-full ${colors.form.input} rounded-lg px-3 py-2 ${colors.text.primary} ${colors.form.placeholder}`}
-            placeholder="Amount (stroops)"
+            placeholder={t("repay.form.amountPlaceholder")}
             value={amount}
             onChange={(e) => {
               setAmount(e.target.value);
@@ -355,7 +362,7 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
             min={loanDetails.minimumRepayment ?? undefined}
             max={loanDetails.outstanding ?? undefined}
             disabled={submitting}
-            aria-label="Repayment amount in stroops"
+            aria-label={t("repay.form.amountLabel")}
             aria-describedby="repay-health-preview"
           />
 
@@ -366,22 +373,24 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
             role="status"
             aria-live="polite"
           >
-            <span className={colors.text.secondary}>Projected health factor: </span>
+            <span className={colors.text.secondary}>{t("repay.preview.projectedHealthFactor")} </span>
             <span className="font-semibold">{formatHealthFactor(projectedHealthFactor)}</span>
             {loanDetails.healthFactor != null && (
               <span className={`ml-2 text-xs ${colors.text.secondary}`}>
-                (current {formatHealthFactor(loanDetails.healthFactor)})
+                {t("repay.preview.currentHealthFactor", {
+                  value: formatHealthFactor(loanDetails.healthFactor),
+                })}
               </span>
             )}
             {belowMinimum && (
-              <p className="text-red-600 text-xs mt-1">Amount is below the minimum repayment.</p>
+              <p className="text-red-600 text-xs mt-1">{t("repay.errors.belowMinimum")}</p>
             )}
             {exceedsOutstanding && (
-              <p className="text-red-600 text-xs mt-1">Amount exceeds the outstanding balance.</p>
+              <p className="text-red-600 text-xs mt-1">{t("repay.errors.exceedsOutstanding")}</p>
             )}
           </div>
 
-          <Tooltip hint="R — Repay loan">
+          <Tooltip hint={t("repay.tooltip")}>
             {/*
              * #1204: button is disabled immediately on first click (`submitting=true`)
              * and re-enabled only after the response arrives (finally block).
@@ -392,15 +401,15 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
               onClick={requestConfirmation}
               disabled={isButtonDisabled}
               aria-disabled={isButtonDisabled}
-              aria-label={submitting ? "Processing repayment…" : "Review repayment"}
+              aria-label={submitting ? t("repay.actions.processingAria") : t("repay.actions.review")}
               className={`w-full ${colors.secondary.bg} ${colors.secondary.text} py-2.5 rounded-xl font-semibold ${colors.secondary.hover} transition ${colors.interactive.disabled} ${colors.interactive.focus} flex items-center justify-center gap-2`}
             >
               {submitting ? (
                 <>
-                  <Spinner label="Processing repayment…" />
-                  Processing…
+                  <Spinner label={t("repay.actions.processingAria")} />
+                  {t("repay.actions.processing")}
                 </>
-              ) : "Review repayment"}
+              ) : t("repay.actions.review")}
             </button>
           </Tooltip>
           {pendingHash && <TransactionProgress phase={transactionStatus} hash={pendingHash} error={pendingError} />}
@@ -417,19 +426,19 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
         >
           <div className={`w-full max-w-sm rounded-2xl p-5 space-y-4 bg-white dark:bg-[#1A1005] ${colors.text.primary}`}>
             <h3 id="repay-confirm-title" className="text-lg font-semibold">
-              Confirm repayment
+              {t("repay.confirm.title")}
             </h3>
             <dl className="space-y-2 text-sm">
               <div className="flex justify-between">
-                <dt className={colors.text.secondary}>Repayment amount</dt>
+                <dt className={colors.text.secondary}>{t("repay.confirm.amount")}</dt>
                 <dd className="font-semibold">{formatStroops(repayAmount)}</dd>
               </div>
               <div className="flex justify-between">
-                <dt className={colors.text.secondary}>New health factor</dt>
+                <dt className={colors.text.secondary}>{t("repay.confirm.newHealthFactor")}</dt>
                 <dd className="font-semibold">{formatHealthFactor(projectedHealthFactor)}</dd>
               </div>
               <div className="flex justify-between">
-                <dt className={colors.text.secondary}>Estimated fee</dt>
+                <dt className={colors.text.secondary}>{t("repay.confirm.estimatedFee")}</dt>
                 <dd className="font-semibold">{formatStroops(ESTIMATED_FEE_STROOPS)}</dd>
               </div>
             </dl>
@@ -440,7 +449,7 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
                 disabled={submitting}
                 className={`flex-1 py-2.5 rounded-xl font-semibold ${colors.form.input} ${colors.text.primary} ${colors.interactive.focus}`}
               >
-                Cancel
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -451,10 +460,10 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
               >
                 {submitting ? (
                   <>
-                    <Spinner label="Processing repayment…" />
-                    Processing…
+                    <Spinner label={t("repay.actions.processingAria")} />
+                    {t("repay.actions.processing")}
                   </>
-                ) : "Confirm repayment"}
+                ) : t("repay.actions.confirm")}
               </button>
             </div>
           </div>
@@ -471,7 +480,7 @@ export default function RepayPanel({ walletAddress, initialLoanId, initialAmount
           aria-disabled={isButtonDisabled}
           className="w-full bg-gold text-brown py-3 rounded-xl font-bold shadow-md active:scale-[0.98] transition-transform disabled:opacity-50"
         >
-          {submitting ? "Processing…" : "Review repayment"}
+          {submitting ? t("repay.actions.processing") : t("repay.actions.review")}
         </button>
       </div>
     </>
