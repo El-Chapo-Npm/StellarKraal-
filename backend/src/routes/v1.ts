@@ -14,15 +14,17 @@ import {
   getDeliveryLogs,
   deleteWebhook,
   replayDeadLetterWebhooks,
+  rotateWebhookSecret,
 } from '../webhooks';
 import { timeoutMiddleware } from '../middleware/timeout';
-import { writeLimiter, readLimiter } from '../middleware/rateLimit';
+import { writeLimiter, readLimiter, globalLimiter } from '../middleware/rateLimit';
 import rateLimit from 'express-rate-limit';
 import { deprecationHeadersWhen } from '../middleware/deprecation';
 import { fireAlert } from '../utils/alerting';
 import { rules } from '../utils/alertRules';
 import rpcClient from '../utils/rpcClient';
-import { healthRouter } from './health';
+import { healthRouter, getDetailedHealth } from './health';
+import { adminApiKeyMiddleware } from '../middleware/adminApiKey';
 import { loanRepaymentRouter } from './loanRepayment';
 import {
   registerCollateralSchema,
@@ -31,9 +33,10 @@ import {
   batchRegisterCollateral,
   getCollateralById,
 } from '../services/collateralService';
-import { getProfile, updateProfile, insertAuditEntry, listCollateral, listLoans, getLoan, getTransaction } from '../db/store';
+import { getProfile, updateProfile, insertAuditEntry, listCollateral, listCollateralCursor, listLoans, getLoan, getTransaction } from '../db/store';
 import { updateProfileSchema } from '../validators/profile';
-import { validate } from '../middleware/validate';
+import { validate, ValidatedRequest } from '../middleware/validate';
+import { registerWebhookSchema } from '../validators/requestSchemas';
 import { auditMiddleware, redact, auditLogger } from '../middleware/audit';
 import { idempotencyMiddleware } from '../middleware/idempotency';
 import { etagMiddleware } from '../utils/etag';
@@ -111,10 +114,9 @@ v1Router.use((_req: Request, res: Response, next: NextFunction) => {
 // GET /health/deep — deep infrastructure health check (no auth, no rate limit)
 v1Router.use('/health', healthRouter);
 
-// GET /health — shallow liveness check
-v1Router.get('/health', async (req: Request, res: Response, next: NextFunction) => {
+// GET /health — shallow liveness check (minimal payload, global rate limit)
+v1Router.get('/health', globalLimiter, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const uptime = Math.floor((Date.now() - startTime) / 1000);
     let rpcReachable = false;
     try {
       await pool.run((s) => s.getHealth());
@@ -123,16 +125,22 @@ v1Router.get('/health', async (req: Request, res: Response, next: NextFunction) 
       // degraded
     }
     res.status(rpcReachable ? 200 : 503).json({
-      status: rpcReachable ? 'healthy' : 'degraded',
-      version: APP_VERSION,
-      uptime,
-      rpcReachable,
-      pool: pool.stats(),
+      status: rpcReachable ? 'ok' : 'degraded',
     });
   } catch (err) {
     next(err);
   }
 });
+
+// GET /admin/health — full detailed health payload (admin API key required)
+v1Router.get(
+  '/admin/health',
+  adminApiKeyMiddleware,
+  asyncHandler(async (_req: Request, res: Response) => {
+    const detail = await getDetailedHealth();
+    res.status(detail.healthy ? 200 : 503).json(detail);
+  })
+);
 
 v1Router.post(
   '/collateral/register',
@@ -140,12 +148,9 @@ v1Router.post(
   idempotencyMiddleware,
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
   writeLimiter,
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = registerCollateralSchema.safeParse(req.body);
-    if (!validation.success) {
-      return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
-    }
-    const result = await registerCollateral(validation.data);
+  validate(registerCollateralSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof registerCollateralSchema>, res: Response) => {
+    const result = await registerCollateral(req.body);
     res.status(201).json(result);
   })
 );
@@ -156,12 +161,9 @@ v1Router.post(
   idempotencyMiddleware,
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
   writeLimiter,
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = batchRegisterCollateralSchema.safeParse(req.body);
-    if (!validation.success) {
-      return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
-    }
-    const result = await batchRegisterCollateral(validation.data);
+  validate(batchRegisterCollateralSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof batchRegisterCollateralSchema>, res: Response) => {
+    const result = await batchRegisterCollateral(req.body);
     res.json(result);
   })
 );
@@ -171,12 +173,9 @@ v1Router.post(
   auditMiddleware,
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
   writeLimiter,
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = loanRequestSchema.safeParse(req.body);
-    if (!validation.success) {
-      return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
-    }
-    const result = await requestLoan(validation.data);
+  validate(loanRequestSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof loanRequestSchema>, res: Response) => {
+    const result = await requestLoan(req.body);
     res.json(result);
   })
 );
@@ -186,12 +185,9 @@ v1Router.post(
   auditMiddleware,
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
   writeLimiter,
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = loanRepaySchema.safeParse(req.body);
-    if (!validation.success) {
-      return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
-    }
-    const result = await repayLoan(validation.data);
+  validate(loanRepaySchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof loanRepaySchema>, res: Response) => {
+    const result = await repayLoan(req.body);
     res.json(result);
   })
 );
@@ -204,13 +200,10 @@ v1Router.post(
   auditMiddleware,
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
   writeLimiter,
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = loanLiquidateSchema.safeParse(req.body);
-    if (!validation.success) {
-      return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
-    }
+  validate(loanLiquidateSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof loanLiquidateSchema>, res: Response) => {
     try {
-      const result = await liquidateLoan(validation.data);
+      const result = await liquidateLoan(req.body);
       res.json(result);
     } catch (err) {
       if (err instanceof LoanNotFoundError) {
@@ -243,6 +236,124 @@ v1Router.get(
     const result = await getHealthFactor(req.params.loanId as string);
     res.json(result);
   })
+);
+
+/**
+ * @openapi
+ * /collateral:
+ *   get:
+ *     tags:
+ *       - collateral
+ *     summary: List collateral records with cursor-based pagination
+ *     description: |
+ *       Returns a paginated list of collateral records. Supports both
+ *       cursor-based pagination (pass `cursor=` for the first page, then use
+ *       `nextCursor` from each response) and offset-based pagination via `page`.
+ *       Default page size is 20, maximum is 100. Closes #1350.
+ *     operationId: listCollateral
+ *     parameters:
+ *       - in: query
+ *         name: cursor
+ *         schema:
+ *           type: string
+ *         description: Opaque cursor token from a previous response (empty string = first page)
+ *       - in: query
+ *         name: limit
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 100
+ *           default: 20
+ *         description: Maximum records to return
+ *       - in: query
+ *         name: page
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *         description: Page number for offset-based pagination (ignored when cursor is present)
+ *       - in: query
+ *         name: status
+ *         schema:
+ *           type: string
+ *           enum: [available, pledged, liquidated]
+ *         description: Filter by collateral status
+ *       - in: query
+ *         name: ownerId
+ *         schema:
+ *           type: string
+ *         description: Filter by owner wallet address
+ *     responses:
+ *       '200':
+ *         description: Collateral list
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 data:
+ *                   type: array
+ *                 nextCursor:
+ *                   type: string
+ *                   nullable: true
+ *                 hasMore:
+ *                   type: boolean
+ *                 totalCount:
+ *                   type: integer
+ *                 paginationMode:
+ *                   type: string
+ *                   enum: [cursor, offset]
+ *       '400':
+ *         $ref: '#/components/responses/ValidationError'
+ */
+v1Router.get(
+  '/collateral',
+  readLimiter,
+  (req: Request, res: Response) => {
+    const query = req.query as Record<string, string | undefined>;
+    const rawLimit = query.limit ? parseInt(query.limit, 10) : 20;
+    if (isNaN(rawLimit) || rawLimit < 1 || rawLimit > 100) {
+      return res.status(400).json({ error: 'limit must be an integer between 1 and 100' });
+    }
+
+    // Cursor mode: triggered when the `cursor` query param is present (even empty string)
+    if ('cursor' in query) {
+      const result = listCollateralCursor({
+        cursor: query.cursor ?? '',
+        limit: rawLimit,
+        status: query.status as 'available' | 'pledged' | 'liquidated' | undefined,
+        ownerId: query.ownerId,
+      });
+      return res.json({
+        data: result.data,
+        nextCursor: result.nextCursor,
+        hasMore: result.hasMore,
+        totalCount: result.totalCount,
+        limit: rawLimit,
+        paginationMode: 'cursor',
+      });
+    }
+
+    // Offset mode (legacy / backwards compat)
+    const page = query.page ? parseInt(query.page, 10) : 1;
+    if (isNaN(page) || page < 1) {
+      return res.status(400).json({ error: 'page must be a positive integer' });
+    }
+    const result = listCollateral({
+      status: query.status as 'available' | 'pledged' | 'liquidated' | undefined,
+      ownerId: query.ownerId,
+      page,
+      limit: rawLimit,
+    });
+    return res.json({
+      data: result.data,
+      total: result.total,
+      page: result.page,
+      limit: result.limit,
+      nextCursor: null,
+      hasMore: false,
+      paginationMode: 'offset',
+    });
+  }
 );
 
 v1Router.get('/collateral/:id', readLimiter, (req: Request, res: Response) => {
@@ -322,16 +433,39 @@ v1Router.post(
   '/webhooks',
   auditMiddleware,
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
-  (req: Request, res: Response) => {
-    const { url, encrypt } = req.body;
-    if (!url || typeof url !== 'string') {
-      return res.status(400).json({ error: 'url is required' });
-    }
+  validate(registerWebhookSchema, { errorShape: 'issues' }),
+  (req: ValidatedRequest<typeof registerWebhookSchema>, res: Response) => {
+    const { url, encrypt, events } = req.body;
     try {
-      return res.status(201).json(registerWebhook(url, encrypt === true));
+      return res.status(201).json(registerWebhook(url, encrypt === true, events));
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to register webhook';
       return res.status(400).json({ error: message });
+    }
+  }
+);
+
+v1Router.post(
+  '/admin/webhooks/:id/rotate-secret',
+  requireRole('admin'),
+  auditMiddleware,
+  timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
+  (req: Request, res: Response) => {
+    const graceMsRaw = req.body?.graceMs;
+    const graceMs =
+      typeof graceMsRaw === 'number' && Number.isFinite(graceMsRaw) && graceMsRaw >= 0
+        ? graceMsRaw
+        : undefined;
+    try {
+      const reg = rotateWebhookSecret(req.params.id as string, graceMs);
+      return res.json({
+        id: reg.id,
+        secret: reg.secret,
+        previousSecretExpiresAt: reg.previousSecretExpiresAt,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to rotate webhook secret';
+      return res.status(404).json({ error: message });
     }
   }
 );
@@ -505,12 +639,12 @@ v1Router.get('/settings/:wallet', readLimiter, (req: Request, res: Response) => 
   res.json(existing);
 });
 
-v1Router.put('/settings/:wallet', auditMiddleware, (req: Request, res: Response) => {
-  const wallet = req.params.wallet as string;
-  const validation = settingsSchema.safeParse(req.body);
-  if (!validation.success) {
-    return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
-  }
+v1Router.put(
+  '/settings/:wallet',
+  auditMiddleware,
+  validate(settingsSchema, { errorShape: 'issues' }),
+  (req: ValidatedRequest<typeof settingsSchema, { wallet: string }>, res: Response) => {
+  const wallet = req.params.wallet;
   const existing = settingsStore.get(wallet) ?? {
     walletAddress: wallet,
     joinDate: new Date().toISOString(),
@@ -518,10 +652,11 @@ v1Router.put('/settings/:wallet', auditMiddleware, (req: Request, res: Response)
     language: 'en',
     currency: 'USD',
   };
-  const updated: UserSettings = { ...existing, ...validation.data };
+  const updated: UserSettings = { ...existing, ...req.body };
   settingsStore.set(wallet, updated);
   res.json(updated);
-});
+  }
+);
 
 // ── Notification preferences (issue #1528) ────────────────────────────────────
 
@@ -760,7 +895,7 @@ v1Router.get(
 v1Router.patch(
   '/profile',
   auditMiddleware,
-  validate(updateProfileSchema),
+  validate(updateProfileSchema, { errorShape: 'list' }),
   asyncHandler(async (req: Request, res: Response) => {
     const user = (req as any).user as { publicKey?: string } | undefined;
     if (!user?.publicKey) {

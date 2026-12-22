@@ -7,6 +7,7 @@
  * In production, replace with actual database queries.
  */
 import { logLoanStateTransition } from '../loanStateMachine';
+import { encryptProfilePii, decryptProfilePii } from '../utils/piiEncryption';
 
 export interface AppraisalEntry {
   date: string;
@@ -364,6 +365,95 @@ export function listDeletedCollateral(): CollateralRecord[] {
   return [...collateralTable.values()].filter((r) => r.deletedAt !== null);
 }
 
+/**
+ * Encode a cursor from a collateral record's `createdAt` timestamp and `id`.
+ * @param createdAt - ISO 8601 creation timestamp.
+ * @param id - Collateral record ID.
+ * @returns Base64url-encoded cursor string.
+ */
+export function encodeCollateralCursor(createdAt: string, id: string): string {
+  return Buffer.from(`${createdAt}|${id}`).toString('base64url');
+}
+
+/**
+ * Decode a cursor produced by {@link encodeCollateralCursor}.
+ * @param cursor - Base64url-encoded cursor string.
+ * @returns Decoded `{ createdAt, id }` or `null` if the cursor is malformed.
+ */
+export function decodeCollateralCursor(
+  cursor: string
+): { createdAt: string; id: string } | null {
+  try {
+    const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
+    const pipeIdx = decoded.indexOf('|');
+    if (pipeIdx === -1) return null;
+    const createdAt = decoded.slice(0, pipeIdx);
+    const id = decoded.slice(pipeIdx + 1);
+    if (!createdAt || !id || isNaN(new Date(createdAt).getTime())) return null;
+    return { createdAt, id };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Return non-deleted collateral records using cursor-based pagination.
+ *
+ * Records are ordered by `(createdAt DESC, id DESC)` for stable traversal.
+ * The cursor encodes the `createdAt` + `id` of the last record seen.
+ *
+ * @param filters - Filter and pagination parameters.
+ * @param filters.cursor - Opaque page token from a previous response (empty string = first page).
+ * @param filters.limit - Page size (default 20, max 100).
+ * @param filters.status - Optional status filter.
+ * @param filters.ownerId - Optional owner filter.
+ * @returns `{ data, nextCursor, hasMore, totalCount }`.
+ */
+export function listCollateralCursor(filters?: {
+  cursor?: string;
+  limit?: number;
+  status?: CollateralStatus;
+  ownerId?: string;
+}): { data: CollateralRecord[]; nextCursor: string | null; hasMore: boolean; totalCount: number } {
+  const limit = Math.min(filters?.limit ?? 20, 100);
+
+  let results = [...collateralTable.values()].filter((r) => r.deletedAt === null);
+  if (filters?.status) results = results.filter((r) => r.status === filters.status);
+  if (filters?.ownerId) results = results.filter((r) => r.owner === filters.ownerId);
+
+  // Sort descending by (createdAt, id) for stable cursor traversal
+  results.sort((a, b) => {
+    const tDiff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    if (tDiff !== 0) return tDiff;
+    return b.id < a.id ? -1 : b.id > a.id ? 1 : 0;
+  });
+
+  const totalCount = results.length;
+
+  // Apply cursor position
+  if (filters?.cursor) {
+    const decoded = decodeCollateralCursor(filters.cursor);
+    if (decoded) {
+      const cursorTs = new Date(decoded.createdAt).getTime();
+      const cursorId = decoded.id;
+      const idx = results.findIndex((r) => {
+        const rTs = new Date(r.createdAt).getTime();
+        if (rTs !== cursorTs) return rTs < cursorTs;
+        return r.id <= cursorId;
+      });
+      results = idx === -1 ? [] : results.slice(idx);
+    }
+    // Invalid cursor is treated as first page (graceful degradation)
+  }
+
+  const page = results.slice(0, limit);
+  const hasMore = results.length > limit;
+  const last = page[page.length - 1];
+  const nextCursor = hasMore && last ? encodeCollateralCursor(last.createdAt, last.id) : null;
+
+  return { data: page, nextCursor, hasMore, totalCount };
+}
+
 // ── Loans ─────────────────────────────────────────────────────────────────────
 
 /**
@@ -545,6 +635,14 @@ export function listLoansCursor(filters?: {
       : null;
 
   return { data, nextCursor, hasMore };
+}
+
+/**
+ * Return every non-deleted collateral record (unpaginated).
+ * Intended for aggregate metrics/statistics, not for API responses.
+ */
+export function listAllCollateral(): CollateralRecord[] {
+  return [...collateralTable.values()].filter((r) => r.deletedAt === null);
 }
 
 /**
@@ -899,6 +997,10 @@ export type UserRole = 'borrower' | 'admin';
 export interface UserProfile {
   walletAddress: string;
   displayName?: string;
+  /** Contact phone number. Encrypted at rest (issue #1690). */
+  phone?: string;
+  /** Government-issued national ID. Encrypted at rest (issue #1690). */
+  nationalId?: string;
   /** Access-control role. Defaults to 'borrower' for new profiles. */
   role: UserRole;
   notificationPreferences?: {
@@ -919,7 +1021,8 @@ const profileTable: Map<string, UserProfile> = new Map();
  * @returns The {@link UserProfile} or `undefined` if not found.
  */
 export function getProfile(walletAddress: string): UserProfile | undefined {
-  return profileTable.get(walletAddress);
+  const stored = profileTable.get(walletAddress);
+  return stored ? decryptProfilePii(stored) : undefined;
 }
 
 /**
@@ -941,8 +1044,8 @@ export function updateProfile(
       ...updates,
       updatedAt: now,
     };
-    profileTable.set(walletAddress, updated);
-    return updated;
+    profileTable.set(walletAddress, encryptProfilePii(updated));
+    return decryptProfilePii(updated);
   }
 
   const profile: UserProfile = {
@@ -952,8 +1055,25 @@ export function updateProfile(
     updatedAt: now,
     ...updates,
   };
-  profileTable.set(walletAddress, profile);
-  return profile;
+  profileTable.set(walletAddress, encryptProfilePii(profile));
+  return decryptProfilePii(profile);
+}
+
+/**
+ * Encrypt any plaintext PII fields on existing profile rows in place.
+ * Idempotent: rows whose PII fields are already ciphertext are left untouched.
+ * @returns The number of profile rows that were migrated.
+ */
+export function migrateProfilePii(): number {
+  let migrated = 0;
+  for (const [walletAddress, stored] of profileTable.entries()) {
+    const encrypted = encryptProfilePii(stored);
+    if (encrypted.phone !== stored.phone || encrypted.nationalId !== stored.nationalId) {
+      profileTable.set(walletAddress, encrypted);
+      migrated += 1;
+    }
+  }
+  return migrated;
 }
 
 /**
@@ -964,6 +1084,43 @@ export function updateProfile(
  */
 export function getUserRole(walletAddress: string): UserRole {
   return profileTable.get(walletAddress)?.role ?? 'borrower';
+}
+
+/**
+ * Anonymize a user's off-chain PII while retaining on-chain references.
+ *
+ * The wallet address (the on-chain reference) is preserved so loan and
+ * collateral records remain linked to the chain, but all off-chain PII
+ * (display name, notification preferences) is cleared.
+ *
+ * @param walletAddress - Stellar wallet address of the user to anonymize.
+ * @returns The anonymized {@link UserProfile}, or `undefined` if no profile exists.
+ */
+export function anonymizeProfile(walletAddress: string): UserProfile | undefined {
+  const existing = profileTable.get(walletAddress);
+  if (!existing) return undefined;
+
+  const anonymized: UserProfile = {
+    walletAddress: existing.walletAddress,
+    role: existing.role,
+    createdAt: existing.createdAt,
+    updatedAt: new Date().toISOString(),
+  };
+  profileTable.set(walletAddress, anonymized);
+  return anonymized;
+}
+
+/**
+ * Return the number of active (non-terminal) loans for a borrower.
+ * Active statuses are `active`, `at_risk`, and `paused`.
+ * @param borrower - Borrower wallet/public key.
+ * @returns Count of active loans.
+ */
+export function countActiveLoansForBorrower(borrower: string): number {
+  const activeStatuses: LoanStatus[] = ['active', 'at_risk', 'paused'];
+  return [...loanTable.values()].filter(
+    (r) => r.deletedAt === null && r.borrower === borrower && activeStatuses.includes(r.status ?? 'active')
+  ).length;
 }
 
 /**
@@ -987,6 +1144,107 @@ export function setUserRole(walletAddress: string, role: UserRole): UserProfile 
  */
 const ledgerCursorTable: Map<string, number> = new Map();
 
+// ── Durable ledger cursor persistence ─────────────────────────────────────────
+// The cursor is mirrored to the SQLite/Postgres layer so the contract event
+// listener resumes from the last processed ledger after a restart (#1664).
+// The in-memory map stays as a synchronous read cache; writes are persisted
+// best-effort and rehydrated on first read.
+
+const LEDGER_CURSOR_TABLE = 'ledger_cursors';
+let ledgerCursorHydrated = false;
+
+function ledgerCursorSqliteFile(): string {
+  if (process.env.DB_FILE) return process.env.DB_FILE;
+  if (process.env.DATABASE_URL?.startsWith('sqlite:')) {
+    return process.env.DATABASE_URL.slice('sqlite:'.length);
+  }
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return require('path').join(__dirname, '../../dev.sqlite3');
+}
+
+function isPgDriver(): boolean {
+  const url = process.env.DATABASE_URL;
+  return !!url && (url.startsWith('postgres://') || url.startsWith('postgresql://'));
+}
+
+function runSqlite(sql: string, params: unknown[] = []): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const sqlite = require('sqlite3') as typeof import('sqlite3');
+  return new Promise<void>((resolve, reject) => {
+    const db = new sqlite.Database(ledgerCursorSqliteFile(), (err) => {
+      if (err) return reject(err);
+      db.run(sql, params, (runErr) => {
+        db.close(() => (runErr ? reject(runErr) : resolve()));
+      });
+    });
+  });
+}
+
+function readSqlite<T>(sql: string, params: unknown[] = []): Promise<T[]> {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const sqlite = require('sqlite3') as typeof import('sqlite3');
+  return new Promise<T[]>((resolve, reject) => {
+    const db = new sqlite.Database(ledgerCursorSqliteFile(), (err) => {
+      if (err) return reject(err);
+      db.all(sql, params, (queryErr: Error | null, rows: T[]) => {
+        db.close(() => (queryErr ? reject(queryErr) : resolve(rows)));
+      });
+    });
+  });
+}
+
+async function persistLedgerCursor(key: string, ledger: number): Promise<void> {
+  try {
+    if (isPgDriver()) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { pgQuery } = require('./database') as typeof import('./database');
+      await pgQuery(
+        `INSERT INTO ${LEDGER_CURSOR_TABLE} (key, ledger) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET ledger = EXCLUDED.ledger`,
+        [key, ledger]
+      );
+      return;
+    }
+    await runSqlite(
+      `CREATE TABLE IF NOT EXISTS ${LEDGER_CURSOR_TABLE} (key TEXT PRIMARY KEY, ledger INTEGER NOT NULL)`
+    );
+    await runSqlite(
+      `INSERT INTO ${LEDGER_CURSOR_TABLE} (key, ledger) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET ledger = excluded.ledger`,
+      [key, ledger]
+    );
+  } catch {
+    // Persistence is best-effort; the in-memory cache remains authoritative
+    // for the current process so event processing is never blocked.
+  }
+}
+
+async function hydrateLedgerCursors(): Promise<void> {
+  if (ledgerCursorHydrated) return;
+  ledgerCursorHydrated = true;
+  try {
+    let rows: { key: string; ledger: number }[] = [];
+    if (isPgDriver()) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { pgQuery } = require('./database') as typeof import('./database');
+      rows = await pgQuery<{ key: string; ledger: number }>(
+        `SELECT key, ledger FROM ${LEDGER_CURSOR_TABLE}`
+      );
+    } else {
+      rows = await readSqlite<{ key: string; ledger: number }>(
+        `SELECT key, ledger FROM ${LEDGER_CURSOR_TABLE}`
+      );
+    }
+    for (const row of rows) {
+      if (!ledgerCursorTable.has(row.key)) {
+        ledgerCursorTable.set(row.key, Number(row.ledger));
+      }
+    }
+  } catch {
+    // Table may not exist yet on a fresh database — start from 0.
+  }
+}
+
 /**
  * Persist the last processed ledger sequence for a given cursor key.
  * Called by the contract event listener after successfully processing events
@@ -997,6 +1255,7 @@ const ledgerCursorTable: Map<string, number> = new Map();
  */
 export function setLedgerCursor(key: string, ledger: number): void {
   ledgerCursorTable.set(key, ledger);
+  void persistLedgerCursor(key, ledger);
 }
 
 /**
@@ -1007,5 +1266,17 @@ export function setLedgerCursor(key: string, ledger: number): void {
  * @returns The last persisted ledger sequence, or `0` if not yet set.
  */
 export function getLedgerCursor(key: string): number {
+  if (!ledgerCursorHydrated) {
+    void hydrateLedgerCursors();
+  }
   return ledgerCursorTable.get(key) ?? 0;
+}
+
+/**
+ * Await hydration of persisted ledger cursors from the database.
+ * Useful for callers (and tests) that need the durable value immediately
+ * after a restart before the first event poll.
+ */
+export async function loadLedgerCursors(): Promise<void> {
+  await hydrateLedgerCursors();
 }

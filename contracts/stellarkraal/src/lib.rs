@@ -10,6 +10,7 @@
 //! - The contract can be paused (with optional auto-expiry) to halt new operations
 //!   while still allowing repayments.
 #![warn(missing_docs)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![no_std]
 #[cfg(test)]
 mod tests;
@@ -52,6 +53,27 @@ pub fn compute_interest_accrual(
         .checked_mul(rate_bps as i128)?
         .checked_mul(elapsed_seconds as i128)?
         .checked_div(10_000i128 * 31_536_000i128)
+}
+
+/// Accrue interest on a loan record up to `now`, returning the updated record.
+///
+/// Interest is computed from `loan.outstanding` over the elapsed time since
+/// `loan.last_interest_time` and added to `loan.interest_accrued`. The
+/// `last_interest_time` cursor is advanced to `now` so that repeated calls
+/// (e.g. repay followed by extend) never double-count the same interval.
+///
+/// Returns `None` if the arithmetic would overflow.
+pub fn accrue_loan(loan: &LoanRecord, rate_bps: u32, now: u64) -> Option<LoanRecord> {
+    let mut updated = loan.clone();
+    if now <= updated.last_interest_time {
+        return Some(updated);
+    }
+    let elapsed = now - updated.last_interest_time;
+    if let Some(interest) = compute_interest_accrual(updated.outstanding, rate_bps, elapsed) {
+        updated.interest_accrued = updated.interest_accrued.checked_add(interest)?;
+    }
+    updated.last_interest_time = now;
+    Some(updated)
 }
 
 // ── Storage keys ────────────────────────────────────────────────────────────
@@ -142,6 +164,11 @@ pub const DEFAULT_TWAP_CAP: u32 = 60;
 /// Default minimum number of observations required for TWAP enforcement (#488).
 pub const DEFAULT_TWAP_MIN_OBS: u32 = 2;
 
+/// Default TWAP averaging window, in **ledgers** (720 ledgers ≈ 1 hour at
+/// ~5 s per ledger).  Used by `initialize`, `get_twap_window` and
+/// `set_twap_window` so all three agree on the same default (#1624).
+pub const DEFAULT_TWAP_WINDOW: u64 = 720;
+
 // ── TTL management ───────────────────────────────────────────────────────────
 
 /// Minimum remaining TTL (in ledgers) below which a persistent entry is extended.
@@ -220,6 +247,15 @@ pub enum Error {
     InsufficientTwapData = 31,
     /// Requested amount exceeds per-collateral max LTV.
     ExceedsMaxLtv = 32,
+    /// Collateral is locked to an active loan and cannot be transferred.
+    CollateralLocked = 33,
+    /// Risk parameters are inconsistent: LTV must be strictly below the
+    /// liquidation threshold.
+    InvalidRiskParams = 34,
+    /// Loan is past its `due_ledger` deadline; extensions are not allowed.
+    LoanPastDue = 35,
+    /// Requested loan would exceed the protocol-level borrow cap for the animal type.
+    BorrowCapExceeded = 36,
 }
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -384,6 +420,8 @@ pub enum DataKey {
     LoanCounter,
     /// Monotonically increasing counter used to assign unique collateral IDs.
     CollateralCounter,
+    /// Collateral IDs registered by an owner.
+    OwnerCollateralIds(Address),
     /// Reentrancy guard flag stored in *temporary* storage.
     Guard,
     /// Liquidator whitelist entry keyed by address.
@@ -404,6 +442,49 @@ pub enum DataKey {
     LastLoanRequest(Address),
     /// A single entry in the TWAP ring buffer, indexed by slot position.
     TwapSlot(u32),
+    /// Protocol-level maximum outstanding debt per animal type (#1637).
+    BorrowCap(Symbol),
+    /// Current outstanding debt per animal type (#1637).
+    OutstandingByType(Symbol),
+    /// Cold protocol configuration grouped into a single persistent entry (#1626).
+    ProtocolConfig,
+}
+
+/// Cold protocol configuration moved out of instance storage (#1626).
+///
+/// These parameters are only read on administrative paths (oracle
+/// configuration, fee updates, pause management) and never on the hot paths
+/// `request_loan`, `repay_loan` or `health_factor`, so they live in a single
+/// persistent entry keyed by [`DataKey::ProtocolConfig`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtocolConfig {
+    /// Origination fee in basis points.
+    pub orig_fee_bps: u32,
+    /// Interest fee in basis points.
+    pub int_fee_bps: u32,
+    /// Close factor in basis points.
+    pub close_factor_bps: u32,
+    /// Liquidation bonus in basis points.
+    pub liq_bonus_bps: u32,
+    /// Maximum number of extensions per loan.
+    pub max_extensions: u32,
+    /// Minimum collateral amount.
+    pub min_collateral: i128,
+    /// Oracle price deviation tolerance in basis points.
+    pub dev_bps: u32,
+    /// Oracle price staleness threshold in seconds.
+    pub stale_thr: u64,
+    /// Minimum oracle response quorum.
+    pub min_quorum: u32,
+    /// TWAP window in seconds.
+    pub twap_window: u64,
+    /// TWAP ring buffer capacity.
+    pub twap_cap: u32,
+    /// Minimum TWAP observations required.
+    pub twap_min_obs: u32,
+    /// Pause duration in seconds.
+    pub pause_dur: u64,
 }
 
 // ── Contract ─────────────────────────────────────────────────────────────────
@@ -482,7 +563,7 @@ impl StellarKraal {
         env.storage().instance().set(&KINK, &8000u32);
         env.storage().instance().set(&TOTAL_BORROWED, &0i128);
         env.storage().instance().set(&TOTAL_LIQUIDITY, &0i128);
-        env.storage().instance().set(&TWAP_WINDOW, &3600u64);
+        env.storage().instance().set(&TWAP_WINDOW, &DEFAULT_TWAP_WINDOW);
         env.storage().instance().set(&LAST_PRICE, &0i128);
         env.storage().instance().set(&LAST_PRICE_TIME, &env.ledger().timestamp());
         env.storage().instance().set(&TWAP_PRICE, &0i128);
@@ -536,7 +617,7 @@ impl StellarKraal {
     ///
     /// A larger window provides stronger protection against flash-loan
     /// price manipulation at the cost of slower response to genuine market
-    /// moves.  The recommended default is **720 ledgers** (~1 hour).
+    /// moves.  The default is [`DEFAULT_TWAP_WINDOW`] (720 ledgers, ~1 hour).
     ///
     /// Passing `0` returns [`Error::InvalidAmount`].
     ///
@@ -552,7 +633,11 @@ impl StellarKraal {
             return Err(Error::InvalidAmount);
         }
 
-        let old_window: u64 = env.storage().instance().get(&TWAP_WINDOW).unwrap_or(720);
+        let old_window: u64 = env
+            .storage()
+            .instance()
+            .get(&TWAP_WINDOW)
+            .unwrap_or(DEFAULT_TWAP_WINDOW);
         env.storage().instance().set(&TWAP_WINDOW, &window_ledgers);
 
         env.events().publish(
@@ -564,8 +649,13 @@ impl StellarKraal {
 
     // ── get_twap_window ───────────────────────────────────────────────────
     /// Return the current TWAP window in ledgers.
+    ///
+    /// Falls back to [`DEFAULT_TWAP_WINDOW`] when unset.
     pub fn get_twap_window(env: Env) -> u64 {
-        env.storage().instance().get(&TWAP_WINDOW).unwrap_or(720)
+        env.storage()
+            .instance()
+            .get(&TWAP_WINDOW)
+            .unwrap_or(DEFAULT_TWAP_WINDOW)
     }
 
     // ── is_paused ─────────────────────────────────────────────────────────
@@ -723,6 +813,50 @@ impl StellarKraal {
         Ok(())
     }
 
+    // ── set_borrow_cap ────────────────────────────────────────────────────
+    /// Set the protocol-level maximum outstanding debt for an animal type.
+    pub fn set_borrow_cap(
+        env: Env,
+        admin: Address,
+        animal_type: Symbol,
+        cap: i128,
+    ) -> Result<(), Error> {
+        Self::assert_initialized(&env)?;
+        Self::assert_admin(&env, &admin)?;
+        admin.require_auth();
+        if cap <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::BorrowCap(animal_type.clone()), &cap);
+        env.events()
+            .publish((symbol_short!("Admin"), symbol_short!("BorrowCap")), (animal_type, cap));
+        Ok(())
+    }
+
+    // ── get_borrow_cap ────────────────────────────────────────────────────
+    /// Return the configured borrow cap for an animal type, or `0` if unset.
+    pub fn get_borrow_cap(env: Env, animal_type: Symbol) -> Result<i128, Error> {
+        Self::assert_initialized(&env)?;
+        Ok(env
+            .storage()
+            .persistent()
+            .get::<_, i128>(&DataKey::BorrowCap(animal_type))
+            .unwrap_or(0))
+    }
+
+    // ── get_outstanding_by_type ───────────────────────────────────────────
+    /// Return the current outstanding debt tracked for an animal type.
+    pub fn get_outstanding_by_type(env: Env, animal_type: Symbol) -> Result<i128, Error> {
+        Self::assert_initialized(&env)?;
+        Ok(env
+            .storage()
+            .persistent()
+            .get::<_, i128>(&DataKey::OutstandingByType(animal_type))
+            .unwrap_or(0))
+    }
+
     pub fn set_min_collateral_value(
         env: Env,
         admin: Address,
@@ -758,7 +892,7 @@ impl StellarKraal {
     /// Read-only — no authentication required.
     pub fn get_liquidation_threshold(env: Env) -> Result<u32, Error> {
         Self::assert_initialized(&env)?;
-        Ok(env.storage().instance().get(&LIQ_THR).unwrap())
+        Self::get_required(&env, &LIQ_THR)
     }
 
     // ── set_liquidation_threshold ─────────────────────────────────────────
@@ -772,6 +906,10 @@ impl StellarKraal {
         admin.require_auth();
         if threshold_bps == 0 || threshold_bps > 10_000 {
             return Err(Error::InvalidAmount);
+        }
+        let current_ltv: u32 = env.storage().instance().get(&LTV).unwrap_or(0);
+        if current_ltv >= threshold_bps {
+            return Err(Error::InvalidRiskParams);
         }
         let old_threshold: u32 = env.storage().instance().get(&LIQ_THR).unwrap_or(0);
         env.storage().instance().set(&LIQ_THR, &threshold_bps);
@@ -853,6 +991,11 @@ impl StellarKraal {
             appraisal_history: history,
         };
         env.storage().persistent().set(&DataKey::Collateral(id), &record);
+        let owner_key = DataKey::OwnerCollateralIds(owner.clone());
+        let mut ids: Vec<u64> = env.storage().persistent().get(&owner_key).unwrap_or(Vec::new(&env));
+        ids.push_back(id);
+        env.storage().persistent().set(&owner_key, &ids);
+        env.storage().persistent().extend_ttl(&owner_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_LEDGERS);
         env.storage().persistent().extend_ttl(&DataKey::Collateral(id), PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_LEDGERS);
 
         env.events().publish(
@@ -926,6 +1069,65 @@ impl StellarKraal {
         Ok(())
     }
 
+    // ── transfer_collateral ───────────────────────────────────────────────
+    /// Transfer an unlocked collateral record to a new owner.
+    ///
+    /// # Authorization
+    /// Only the current owner may initiate the transfer, and the new owner
+    /// must authorise receipt of the collateral.
+    ///
+    /// # Errors
+    /// * [`Error::CollateralNotFound`] – no record exists for `collateral_id`.
+    /// * [`Error::Unauthorized`] – `caller` is not the current owner.
+    /// * [`Error::CollateralLocked`] – the collateral is locked to a loan.
+    ///
+    /// # Events
+    /// Emits a `collateral/transferred` event with the collateral ID, the
+    /// previous owner and the new owner.
+    pub fn transfer_collateral(
+        env: Env,
+        caller: Address,
+        collateral_id: u64,
+        new_owner: Address,
+    ) -> Result<(), Error> {
+        Self::assert_initialized(&env)?;
+        Self::assert_not_paused(&env)?;
+        caller.require_auth();
+
+        let mut collateral: CollateralRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Collateral(collateral_id))
+            .ok_or(Error::CollateralNotFound)?;
+
+        if collateral.owner != caller {
+            return Err(Error::Unauthorized);
+        }
+        if collateral.loan_id != 0 {
+            return Err(Error::CollateralLocked);
+        }
+
+        new_owner.require_auth();
+
+        let previous_owner = collateral.owner.clone();
+        collateral.owner = new_owner.clone();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Collateral(collateral_id), &collateral);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Collateral(collateral_id),
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_LEDGERS,
+        );
+
+        env.events().publish(
+            (Symbol::new(&env, "collateral"), Symbol::new(&env, "transferred")),
+            (collateral_id, previous_owner, new_owner),
+        );
+
+        Ok(())
+    }
+
     // ── request_loan ──────────────────────────────────────────────────────
     /// Request a new loan against one or more collateral records.
     ///
@@ -973,6 +1175,7 @@ impl StellarKraal {
         }
 
         let mut total_collateral_value: i128 = 0;
+        let mut animal_types: Vec<Symbol> = Vec::new(&env);
         for col_id in collateral_ids.iter() {
             let collateral: CollateralRecord = env
                 .storage()
@@ -985,6 +1188,9 @@ impl StellarKraal {
             total_collateral_value = total_collateral_value
                 .checked_add(collateral.appraised_value)
                 .ok_or(Error::InvalidAmount)?;
+            if !animal_types.contains(&collateral.animal_type) {
+                animal_types.push_back(collateral.animal_type.clone());
+            }
 
             // ── Per-collateral-type max LTV check (#1044) ───────────────
             // If a max LTV is configured for this animal type, ensure the
@@ -1023,14 +1229,35 @@ impl StellarKraal {
             total_collateral_value
         };
 
-        let ltv: u32 = env.storage().instance().get(&LTV).unwrap();
+        let ltv: u32 = Self::get_required(&env, &LTV)?;
         let max_loan = compute_ltv(effective_collateral_value, ltv).ok_or(Error::InvalidAmount)?;
 
         if amount > max_loan {
             return Err(Error::InsufficientCollateral);
         }
 
-        let orig_fee_bps: u32 = env.storage().instance().get(&ORIG_FEE).unwrap();
+        let orig_fee_bps: u32 = Self::get_required(&env, &ORIG_FEE)?;
+        // ── Protocol-level borrow cap per animal type (#1637) ───────────
+        for animal_type in animal_types.iter() {
+            if let Some(cap) = env
+                .storage()
+                .persistent()
+                .get::<_, i128>(&DataKey::BorrowCap(animal_type.clone()))
+            {
+                let outstanding: i128 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::OutstandingByType(animal_type.clone()))
+                    .unwrap_or(0);
+                let projected = outstanding
+                    .checked_add(amount)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                if projected > cap {
+                    return Err(Error::BorrowCapExceeded);
+                }
+            }
+        }
+
         let fee = amount.checked_mul(orig_fee_bps as i128).ok_or(Error::InvalidAmount)? / 10_000;
         let disbursement = amount.checked_sub(fee).ok_or(Error::InvalidAmount)?;
 
@@ -1054,22 +1281,42 @@ impl StellarKraal {
         env.storage().persistent().set(&DataKey::Loan(loan_id), &loan);
         env.storage().persistent().extend_ttl(&DataKey::Loan(loan_id), PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_LEDGERS);
 
+        // Track outstanding debt per animal type (#1637).
+        for animal_type in animal_types.iter() {
+            let outstanding: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::OutstandingByType(animal_type.clone()))
+                .unwrap_or(0);
+            let updated = outstanding
+                .checked_add(amount)
+                .ok_or(Error::ArithmeticOverflow)?;
+            env.storage()
+                .persistent()
+                .set(&DataKey::OutstandingByType(animal_type.clone()), &updated);
+            env.storage().persistent().extend_ttl(
+                &DataKey::OutstandingByType(animal_type.clone()),
+                PERSISTENT_TTL_THRESHOLD,
+                PERSISTENT_TTL_LEDGERS,
+            );
+        }
+
         for col_id in collateral_ids.iter() {
             let mut col: CollateralRecord = env
                 .storage()
                 .persistent()
                 .get(&DataKey::Collateral(col_id))
-                .unwrap();
+                .ok_or(Error::CollateralNotFound)?;
             col.loan_id = loan_id;
             env.storage().persistent().set(&DataKey::Collateral(col_id), &col);
             env.storage().persistent().extend_ttl(&DataKey::Collateral(col_id), PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_LEDGERS);
         }
 
-        let token_addr: Address = env.storage().instance().get(&TOKEN).unwrap();
+        let token_addr: Address = Self::get_required(&env, &TOKEN)?;
         let token_client = token::Client::new(&env, &token_addr);
 
         if fee > 0 {
-            let treasury: Address = env.storage().instance().get(&TREASURY).unwrap();
+            let treasury: Address = Self::get_required(&env, &TREASURY)?;
             token_client.transfer(&env.current_contract_address(), &treasury, &fee);
             env.events().publish((symbol_short!("FeeCol"), loan_id), (symbol_short!("originate"), fee));
         }
@@ -1163,12 +1410,12 @@ impl StellarKraal {
             .ok_or(Error::InvalidAmount)?
             / 10_000;
 
-        let token_addr: Address = env.storage().instance().get(&TOKEN).unwrap();
+        let token_addr: Address = Self::get_required(&env, &TOKEN)?;
         let token_client = token::Client::new(&env, &token_addr);
         token_client.transfer(&borrower, &env.current_contract_address(), &repay_amount);
 
         if interest_fee > 0 {
-            let treasury: Address = env.storage().instance().get(&TREASURY).unwrap();
+            let treasury: Address = Self::get_required(&env, &TREASURY)?;
             token_client.transfer(&env.current_contract_address(), &treasury, &interest_fee);
             env.events().publish((symbol_short!("FeeCol"), loan_id), (symbol_short!("interest"), interest_fee));
         }
@@ -1176,6 +1423,12 @@ impl StellarKraal {
         if loan.outstanding == 0 && loan.interest_accrued == 0 {
             loan.status = LoanStatus::Repaid;
         }
+
+        // Reduce tracked outstanding debt per animal type (#1637).
+        if principal_paid > 0 {
+            Self::reduce_outstanding_by_type(&env, &loan, principal_paid)?;
+        }
+
         env.storage().persistent().set(&DataKey::Loan(loan_id), &loan);
         env.storage().persistent().extend_ttl(&DataKey::Loan(loan_id), PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_LEDGERS);
 
@@ -1252,6 +1505,13 @@ impl StellarKraal {
             .unwrap_or(DEFAULT_MAX_EXTENSIONS);
         if extension_count >= max_extensions {
             return Err(Error::ExtensionLimitReached);
+        }
+
+        // Past-due loans are immediately liquidatable and cannot be extended.
+        if let Some(due) = loan.due_ledger {
+            if env.ledger().timestamp() > due {
+                return Err(Error::LoanPastDue);
+            }
         }
 
         let liquidation_threshold: u32 = env.storage().instance().get(&LIQ_THR).unwrap();
@@ -1366,6 +1626,9 @@ impl StellarKraal {
         } else {
             0
         };
+
+        // Reduce tracked outstanding debt per animal type (#1637).
+        Self::reduce_outstanding_by_type(&env, &loan, repay_amount)?;
 
         let borrower = loan.borrower.clone();
         env.storage().persistent().set(&DataKey::Loan(loan_id), &loan);
@@ -1629,6 +1892,25 @@ impl StellarKraal {
             records.push_back(col);
         }
         Ok(records)
+    }
+
+    /// Return a page of collateral IDs registered by an owner.
+    ///
+    /// `offset` is a zero-based index. The requested limit is capped at 100.
+    /// This index contains registrations made after this feature is deployed;
+    /// existing deployments require an index backfill for older records.
+    pub fn get_collateral_by_owner(env: Env, owner: Address, offset: u32, limit: u32) -> Vec<u64> {
+        let ids: Vec<u64> = env.storage().persistent()
+            .get(&DataKey::OwnerCollateralIds(owner))
+            .unwrap_or(Vec::new(&env));
+        let mut page = Vec::new(&env);
+        let end = offset.saturating_add(limit.min(100)).min(ids.len());
+        for i in offset..end {
+            if let Some(id) = ids.get(i) {
+                page.push_back(id);
+            }
+        }
+        page
     }
 
     // ── get_collateral_count ──────────────────────────────────────────────
@@ -1901,6 +2183,11 @@ impl StellarKraal {
 
         if ltv_bps < 1000 || ltv_bps > 9000 {
             return Err(Error::InvalidAmount);
+        }
+
+        let current_threshold: u32 = env.storage().instance().get(&LIQ_THR).unwrap_or(0);
+        if ltv_bps >= current_threshold {
+            return Err(Error::InvalidRiskParams);
         }
 
         let old_ltv: u32 = env.storage().instance().get(&LTV).unwrap();
@@ -2818,6 +3105,18 @@ impl StellarKraal {
         );
     }
 
+    /// Read a required instance-storage key, returning `Error::NotInitialized`
+    /// when the key is absent instead of panicking.
+    fn get_required<T>(env: &Env, key: &Symbol) -> Result<T, Error>
+    where
+        T: soroban_sdk::TryFromVal<Env, soroban_sdk::Val>,
+    {
+        env.storage()
+            .instance()
+            .get(key)
+            .ok_or(Error::NotInitialized)
+    }
+
     fn assert_initialized(env: &Env) -> Result<(), Error> {
         if !env.storage().instance().has(&ADMIN) {
             return Err(Error::NotInitialized);
@@ -2826,7 +3125,7 @@ impl StellarKraal {
     }
 
     fn assert_admin(env: &Env, caller: &Address) -> Result<(), Error> {
-        let admin: Address = env.storage().instance().get(&ADMIN).unwrap();
+        let admin: Address = Self::get_required(env, &ADMIN)?;
         if *caller != admin {
             return Err(Error::Unauthorized);
         }
@@ -2849,6 +3148,43 @@ impl StellarKraal {
     fn assert_not_paused(env: &Env) -> Result<(), Error> {
         if Self::is_paused_raw(env) {
             return Err(Error::ContractPaused);
+        }
+        Ok(())
+    }
+
+    /// Reduce the tracked outstanding debt for each animal type backing `loan`.
+    fn reduce_outstanding_by_type(env: &Env, loan: &LoanRecord, amount: i128) -> Result<(), Error> {
+        if amount <= 0 {
+            return Ok(());
+        }
+        let mut seen: Vec<Symbol> = Vec::new(env);
+        for col_id in loan.collateral_ids.iter() {
+            let collateral: CollateralRecord = match env
+                .storage()
+                .persistent()
+                .get(&DataKey::Collateral(col_id))
+            {
+                Some(c) => c,
+                None => continue,
+            };
+            if seen.contains(&collateral.animal_type) {
+                continue;
+            }
+            seen.push_back(collateral.animal_type.clone());
+            let outstanding: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::OutstandingByType(collateral.animal_type.clone()))
+                .unwrap_or(0);
+            let updated = outstanding.saturating_sub(amount).max(0);
+            env.storage()
+                .persistent()
+                .set(&DataKey::OutstandingByType(collateral.animal_type.clone()), &updated);
+            env.storage().persistent().extend_ttl(
+                &DataKey::OutstandingByType(collateral.animal_type.clone()),
+                PERSISTENT_TTL_THRESHOLD,
+                PERSISTENT_TTL_LEDGERS,
+            );
         }
         Ok(())
     }

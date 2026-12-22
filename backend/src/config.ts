@@ -24,8 +24,17 @@ const envSchema = z.object({
     .default('30000'),
   /** Origination fee in basis points. @default 50 (0.5%) */
   ORIG_FEE_BPS: z.string().regex(/^\d+$/, 'ORIG_FEE_BPS must be a number').default('50'),
-  // Webhook secret
-  WEBHOOK_SECRET: z.string().min(16, 'WEBHOOK_SECRET must be at least 16 characters').optional(),
+  // Webhook secret. Optional outside production (webhook delivery is disabled
+  // when unset); required in production (enforced below) and must be >= 32 chars.
+  WEBHOOK_SECRET: z
+    .string()
+    .min(32, 'WEBHOOK_SECRET must be at least 32 characters')
+    .optional(),
+  /** Previous webhook secret accepted during a rotation grace period. */
+  WEBHOOK_SECRET_PREVIOUS: z
+    .string()
+    .min(16, 'WEBHOOK_SECRET_PREVIOUS must be at least 16 characters')
+    .optional(),
   // Admin key for webhook admin endpoints
   ADMIN_API_KEY: z.string().min(8, 'ADMIN_API_KEY must be at least 8 characters').optional(),
   // Connection pool size
@@ -36,6 +45,32 @@ const envSchema = z.object({
     .string()
     .regex(/^\d+$/, 'APPRAISAL_CACHE_TTL_MS must be a number')
     .default('300000'),
+  // In-memory LRU cache bounds (max entries per cache)
+  RESPONSE_CACHE_MAX_ENTRIES: z
+    .string()
+    .regex(/^\d+$/, 'RESPONSE_CACHE_MAX_ENTRIES must be a number')
+    .default('500'),
+  APPRAISAL_CACHE_MAX_ENTRIES: z
+    .string()
+    .regex(/^\d+$/, 'APPRAISAL_CACHE_MAX_ENTRIES must be a number')
+    .default('1000'),
+  TWAP_CACHE_MAX_ENTRIES: z
+    .string()
+    .regex(/^\d+$/, 'TWAP_CACHE_MAX_ENTRIES must be a number')
+    .default('500'),
+  /**
+   * Optional AWS region used by the Secrets Manager loader when secrets are
+   * injected at runtime via Secrets Manager ARN references (e.g. on ECS).
+   * When unset, the AWS SDK default region chain is used.
+   */
+  AWS_REGION: z.string().optional(),
+  /**
+   * Optional comma-separated list of secret names/ARNs to load from AWS
+   * Secrets Manager at startup (e.g. "jwt-secret,database-url"). Loaded values
+   * are merged into process.env before validation, so JWT_SECRET and
+   * DATABASE_URL can be supplied without static GitHub Actions secrets.
+   */
+  SECRETS_MANAGER_SECRET_IDS: z.string().optional(),
   // JWT secret (min 32 chars recommended)
   JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters').optional(),
   /**
@@ -85,7 +120,7 @@ const envSchema = z.object({
     .default('300000'),
   // Node environment
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
-  // Frontend URL for CORS
+  // Frontend URL for CORS. Required in production unless ALLOWED_ORIGINS is set.
   FRONTEND_URL: z.string().url('FRONTEND_URL must be a valid URL').optional(),
   // Comma-separated list of allowed CORS origins.
   // Wildcard "*" is rejected in production.
@@ -131,13 +166,45 @@ const envSchema = z.object({
   AUDIT_REDACT_FIELDS: z.string().optional(),
   // Log level for the application logger
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+  // Data retention: per-table retention periods in days, comma-separated
+  // `table:days` pairs (e.g. "audit_log:365,loan_pause_log:180").
+  DATA_RETENTION_DAYS: z.string().optional(),
+  // Default retention period in days for tables without an explicit entry.
+  DATA_RETENTION_DEFAULT_DAYS: z
+    .string()
+    .regex(/^\d+$/, 'DATA_RETENTION_DEFAULT_DAYS must be a number')
+    .default('365'),
   // Log rotation: maximum number of log files to keep (7-day retention = 7 files for daily rotation)
   LOG_MAX_FILES: z.string().regex(/^\d+$/, 'LOG_MAX_FILES must be a number').default('7'),
   // Log rotation: maximum size of a single log file before rotation (e.g., "10m")
   LOG_MAX_SIZE: z.string().default('10m'),
+  // When "true", logs are emitted as JSON to stdout only (no local rotating files).
+  // Intended for production deployments shipping logs to a central collector (Loki/CloudWatch).
+  LOG_SHIPPING: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+  /**
+   * OTLP/HTTP collector endpoint. When set, the OpenTelemetry SDK is
+   * initialised and HTTP, DB and Soroban RPC spans are exported to it.
+   * Example: "http://localhost:4318/v1/traces"
+   */
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url('OTEL_EXPORTER_OTLP_ENDPOINT must be a valid URL').optional(),
+  /** Service name reported on exported spans. @default "stellar-kraal-backend" */
+  OTEL_SERVICE_NAME: z.string().min(1).default('stellar-kraal-backend'),
   /** Optional bearer token protecting the Prometheus `/metrics` endpoint.
    *  When unset, `/metrics` remains unauthenticated (dev/local only). */
   METRICS_TOKEN: z.string().optional(),
+  /**
+   * Queries taking longer than this many milliseconds are logged as slow
+   * queries and counted in the `db_slow_queries_total` metric.
+   * @default 500
+   */
+  SLOW_QUERY_MS: z
+    .string()
+    .regex(/^\d+$/, 'SLOW_QUERY_MS must be a number')
+    .default('500')
+    .transform((v) => parseInt(v, 10)),
   // Optional PostgreSQL connection URL; falls back to SQLite when unset.
   DATABASE_URL: z
     .string()
@@ -186,8 +253,15 @@ if (parsed.data.NODE_ENV === 'production') {
     { key: 'JWT_SECRET', label: 'JWT_SECRET' },
     { key: 'WEBHOOK_SECRET', label: 'WEBHOOK_SECRET' },
   ];
+  // Note: WEBHOOK_SECRET has no default fallback; when unset in non-production
+  // environments webhook delivery is disabled with a logged warning.
 
   const missingProd = productionRequired.filter(({ key }) => !parsed.data[key]);
+
+  // CORS must never fall back to a permissive policy in production (#476).
+  if (!parsed.data.FRONTEND_URL && !parsed.data.ALLOWED_ORIGINS) {
+    missingProd.push({ key: 'FRONTEND_URL', label: 'FRONTEND_URL (or ALLOWED_ORIGINS)' });
+  }
 
   if (missingProd.length > 0) {
     const lines: string[] = ['\n❌ Missing required variables for production\n'];
@@ -204,3 +278,12 @@ export const config = parsed.data;
 
 /** Graceful shutdown drain timeout in milliseconds (parsed from SHUTDOWN_TIMEOUT_MS). */
 export const SHUTDOWN_TIMEOUT_MS: number = config.SHUTDOWN_TIMEOUT_MS;
+
+/** Max entries for the in-memory response cache (parsed from RESPONSE_CACHE_MAX_ENTRIES). */
+export const RESPONSE_CACHE_MAX_ENTRIES: number = parseInt(config.RESPONSE_CACHE_MAX_ENTRIES, 10);
+
+/** Max entries for the in-memory appraisal cache (parsed from APPRAISAL_CACHE_MAX_ENTRIES). */
+export const APPRAISAL_CACHE_MAX_ENTRIES: number = parseInt(config.APPRAISAL_CACHE_MAX_ENTRIES, 10);
+
+/** Max entries for the in-memory TWAP cache (parsed from TWAP_CACHE_MAX_ENTRIES). */
+export const TWAP_CACHE_MAX_ENTRIES: number = parseInt(config.TWAP_CACHE_MAX_ENTRIES, 10);

@@ -184,6 +184,40 @@ describe("fireWebhooks", () => {
     expect(log.lastError).toBe("connection refused");
     expect(log.deliveredAt).toBeNull();
   });
+
+  it("skips delivery and logs a warning when WEBHOOK_SECRET is unset", async () => {
+    delete process.env.WEBHOOK_SECRET;
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+    global.fetch = fetchMock as any;
+
+    registerWebhook(WEBHOOK_URL);
+    await fireWebhooks("loan.approved", { loan_id: 8 });
+    await new Promise((r) => setImmediate(r));
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(getDeliveryLogs()).toHaveLength(0);
+    expect(warnSpy).toHaveBeenCalled();
+
+    warnSpy.mockRestore();
+  });
+
+  it("signs with the configured WEBHOOK_SECRET rather than a hard-coded fallback", async () => {
+    const fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+    global.fetch = fetchMock as any;
+
+    registerWebhook(WEBHOOK_URL);
+    await fireWebhooks("loan.approved", { loan_id: 9 });
+    await new Promise((r) => setImmediate(r));
+
+    const [, options] = fetchMock.mock.calls[0];
+    const sentBody: string = options.body;
+    const sentSig: string = options.headers["X-Webhook-Signature"];
+    const expected =
+      "sha256=" + crypto.createHmac("sha256", SECRET).update(sentBody).digest("hex");
+
+    expect(sentSig).toBe(expected);
+  });
 });
 
 // ── HMAC-SHA256 signature — known-vector tests (Issue #1463) ──────────────────
@@ -235,11 +269,12 @@ describe("HMAC-SHA256 signature — known vectors", () => {
     const [, options] = fetchMock.mock.calls[0];
     const sentBody: string = options.body;
     const sentSig: string = options.headers["X-StellarKraal-Signature"];
+    const sentTimestamp: string = options.headers["X-StellarKraal-Timestamp"];
 
-    // The sent signature must match what we compute from the actual body + secret
+    // The signature covers `${timestamp}.${body}`, keyed by the per-webhook secret
     const expected =
       "sha256=" +
-      crypto.createHmac("sha256", reg.secret).update(sentBody).digest("hex");
+      crypto.createHmac("sha256", reg.secret).update(`${sentTimestamp}.${sentBody}`).digest("hex");
     expect(sentSig).toBe(expected);
   });
 
@@ -305,10 +340,11 @@ describe("HMAC-SHA256 signature — known vectors", () => {
       const url: string = call[0];
       const body: string = call[1].body;
       const sig: string = call[1].headers["X-StellarKraal-Signature"];
+      const timestamp: string = call[1].headers["X-StellarKraal-Timestamp"];
       const reg = url.includes("subscriber-a") ? reg1 : reg2;
       const expected =
         "sha256=" +
-        crypto.createHmac("sha256", reg.secret).update(body).digest("hex");
+        crypto.createHmac("sha256", reg.secret).update(`${timestamp}.${body}`).digest("hex");
       expect(sig).toBe(expected);
     }
   });

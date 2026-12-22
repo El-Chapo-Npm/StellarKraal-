@@ -1,17 +1,19 @@
 import express, { Request, Response, NextFunction } from 'express';
-import cors from 'cors';
 import helmet from 'helmet';
 import compression from 'compression';
 import rateLimit from 'express-rate-limit';
 import { config } from './config';
 import { logger } from './utils/logger';
 import { errorHandler } from './middleware/errorHandler';
+import { corsMiddleware } from './middleware/cors';
 import { requestLogger } from './middleware/requestLogger';
 import authRoutes from './routes/auth';
 import userRoutes from './routes/users';
 import loanRoutes from './routes/loans';
 import transactionRoutes from './routes/transactions';
 import healthRoutes from './routes/health';
+import adminHealthRoutes from './routes/adminHealth';
+import { adminApiKeyMiddleware } from './middleware/adminApiKey';
 
 const app = express();
 
@@ -47,7 +49,7 @@ app.use((_req, res, next) => {
   res.removeHeader('X-Powered-By');
   next();
 });
-app.use(cors({ origin: config.corsOrigin, credentials: true }));
+app.use(corsMiddleware);
 app.use(compression());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
@@ -128,8 +130,11 @@ const readLimiter = rateLimit({
 // Apply global limiter to every request
 app.use(globalLimiter);
 
-// Health checks are exempt from tiered limits
-app.use('/api/health', healthRoutes);
+// Public health check: minimal status only, covered by the global limiter
+app.use('/api/health', globalLimiter, healthRoutes);
+
+// Admin health check: full detail, requires admin API key
+app.use('/api/v1/admin/health', adminApiKeyMiddleware, adminHealthRoutes);
 
 // Auth tier: login and refresh
 app.use('/api/auth', authLimiter, authRoutes);

@@ -1,174 +1,49 @@
 export const FREIGHTER_INSTALL_URL = "https://www.freighter.app/";
 
 /**
- * Shared adapter contract implemented by every supported wallet. The UI and
- * hooks only talk to this interface so new wallets can be added without
- * touching call sites.
+ * Unified wallet adapter error. Every Freighter interaction funnels failures
+ * through this type so hooks and UI can branch on a stable `code` instead of
+ * parsing arbitrary SDK messages.
  */
-export interface WalletAdapter {
-  /** Stable identifier used for selection and persistence. */
-  readonly id: WalletId;
-  /** Human readable name shown in the wallet picker. */
-  readonly name: string;
-  /** Where to send users when the wallet is not installed. */
-  readonly installUrl: string;
-  /** Whether the wallet can be used in the current environment. */
-  isAvailable: () => Promise<boolean>;
-  /** Requests access and resolves with the connected public key. */
-  connect: () => Promise<string>;
-  /** Clears the active session for this wallet. */
-  disconnect: () => Promise<void>;
-  /** Returns the currently connected public key, if any. */
-  getPublicKey: () => Promise<string | null>;
-  /** Signs a transaction XDR and returns the signed XDR. */
-  signTransaction: (xdr: string, opts?: { network?: string }) => Promise<string>;
-}
+export type WalletErrorCode =
+  | "not-installed"
+  | "not-allowed"
+  | "no-address"
+  | "wrong-network"
+  | "unknown";
 
-export type WalletId = "freighter" | "xbull" | "albedo" | "lobstr";
+export class WalletAdapterError extends Error {
+  readonly code: WalletErrorCode;
 
-export interface WalletDescriptor {
-  id: WalletId;
-  name: string;
-  installUrl: string;
-}
-
-export const SUPPORTED_WALLETS: WalletDescriptor[] = [
-  { id: "freighter", name: "Freighter", installUrl: FREIGHTER_INSTALL_URL },
-  { id: "xbull", name: "xBull", installUrl: "https://xbull.app/" },
-  { id: "albedo", name: "Albedo", installUrl: "https://albedo.link/" },
-  { id: "lobstr", name: "Lobstr", installUrl: "https://lobstr.co/" },
-];
-
-/**
- * Minimal surface of the Stellar Wallets Kit we depend on. The kit is loaded
- * lazily so it stays out of the initial bundle and can be mocked in tests.
- */
-export interface StellarWalletsKitLike {
-  setWallet?: (id: string) => void;
-  openModal?: (opts?: unknown) => Promise<void>;
-  getPublicKey: () => Promise<unknown>;
-  signTransaction?: (xdr: string, opts?: unknown) => Promise<unknown>;
-  disconnect?: () => Promise<void>;
-}
-
-let kitModulePromise: Promise<StellarWalletsKitLike | null> | null = null;
-
-/**
- * Dynamically imports Stellar Wallets Kit. Returns null when the module is
- * unavailable (SSR, not installed, or a transient failure).
- */
-export async function loadStellarWalletsKit(): Promise<StellarWalletsKitLike | null> {
-  if (typeof window === "undefined") return null;
-  if (!kitModulePromise) {
-    kitModulePromise = import("@creit.tech/stellar-wallets-kit")
-      .then((mod) => {
-        const candidate = mod as unknown as {
-          StellarWalletsKit?: StellarWalletsKitLike;
-          default?: StellarWalletsKitLike;
-        };
-        return candidate.StellarWalletsKit ?? candidate.default ?? (mod as unknown as StellarWalletsKitLike);
-      })
-      .catch(() => {
-        kitModulePromise = null;
-        return null;
-      });
+  constructor(code: WalletErrorCode, message: string) {
+    super(message);
+    this.name = "WalletAdapterError";
+    this.code = code;
   }
-  return kitModulePromise;
 }
 
-function extractPublicKey(value: unknown): string | null {
-  if (typeof value === "string") return value || null;
-  if (value && typeof value === "object") {
-    const key = (value as { publicKey?: unknown; address?: unknown }).publicKey ??
-      (value as { address?: unknown }).address;
-    if (typeof key === "string" && key) return key;
+export function isWalletAdapterError(err: unknown): err is WalletAdapterError {
+  return err instanceof WalletAdapterError;
+}
+
+/** Normalizes any thrown value into a WalletAdapterError. */
+export function toWalletAdapterError(err: unknown): WalletAdapterError {
+  if (isWalletAdapterError(err)) return err;
+  const message = err instanceof Error ? err.message : String(err ?? "Unknown wallet error");
+  const lower = message.toLowerCase();
+  if (lower.includes("not detected") || lower.includes("not installed")) {
+    return new WalletAdapterError("not-installed", message);
   }
-  return null;
-}
-
-function extractSignedXdr(value: unknown): string | null {
-  if (typeof value === "string") return value || null;
-  if (value && typeof value === "object") {
-    const signed = (value as { signedTxXdr?: unknown; signedXDR?: unknown }).signedTxXdr ??
-      (value as { signedXDR?: unknown }).signedXDR;
-    if (typeof signed === "string" && signed) return signed;
+  if (lower.includes("not granted") || lower.includes("denied") || lower.includes("reject")) {
+    return new WalletAdapterError("not-allowed", message);
   }
-  return null;
-}
-
-function createKitAdapter(descriptor: WalletDescriptor): WalletAdapter {
-  const { id, name, installUrl } = descriptor;
-
-  return {
-    id,
-    name,
-    installUrl,
-    async isAvailable() {
-      const kit = await loadStellarWalletsKit();
-      return Boolean(kit);
-    },
-    async connect() {
-      const kit = await loadStellarWalletsKit();
-      if (!kit) {
-        throw new Error(`${name} is not available. Install the wallet or try again later.`);
-      }
-      if (typeof kit.setWallet === "function") {
-        kit.setWallet(id);
-      }
-      const publicKey = await kit.getPublicKey();
-      const address = extractPublicKey(publicKey);
-      if (!address) {
-        throw new Error(`Unable to retrieve your ${name} address.`);
-      }
-      return address;
-    },
-    async disconnect() {
-      const kit = await loadStellarWalletsKit();
-      if (kit && typeof kit.disconnect === "function") {
-        await kit.disconnect();
-      }
-    },
-    async getPublicKey() {
-      const kit = await loadStellarWalletsKit();
-      if (!kit) return null;
-      try {
-        if (typeof kit.setWallet === "function") {
-          kit.setWallet(id);
-        }
-        return extractPublicKey(await kit.getPublicKey());
-      } catch {
-        return null;
-      }
-    },
-    async signTransaction(xdr: string, opts?: { network?: string }) {
-      const kit = await loadStellarWalletsKit();
-      if (!kit || typeof kit.signTransaction !== "function") {
-        throw new Error(`${name} cannot sign transactions right now.`);
-      }
-      if (typeof kit.setWallet === "function") {
-        kit.setWallet(id);
-      }
-      const signed = await kit.signTransaction(xdr, opts);
-      const signedXdr = extractSignedXdr(signed);
-      if (!signedXdr) {
-        throw new Error(`${name} did not return a signed transaction.`);
-      }
-      return signedXdr;
-    },
-  };
-}
-
-export const walletAdapters: Record<WalletId, WalletAdapter> = {
-  freighter: createKitAdapter(SUPPORTED_WALLETS[0]),
-  xbull: createKitAdapter(SUPPORTED_WALLETS[1]),
-  albedo: createKitAdapter(SUPPORTED_WALLETS[2]),
-  lobstr: createKitAdapter(SUPPORTED_WALLETS[3]),
-};
-
-export const walletList: WalletAdapter[] = SUPPORTED_WALLETS.map((w) => walletAdapters[w.id]);
-
-export function getWalletAdapter(id: WalletId): WalletAdapter {
-  return walletAdapters[id];
+  if (lower.includes("network") || lower.includes("passphrase")) {
+    return new WalletAdapterError("wrong-network", message);
+  }
+  if (lower.includes("public key") || lower.includes("address")) {
+    return new WalletAdapterError("no-address", message);
+  }
+  return new WalletAdapterError("unknown", message);
 }
 
 /**
@@ -179,6 +54,213 @@ export interface FreighterApi {
   getPublicKey: () => Promise<unknown>;
   isConnected: () => Promise<unknown>;
   getNetworkDetails: () => Promise<unknown>;
+  isAllowed?: () => Promise<unknown>;
+  setAllowed?: () => Promise<unknown>;
+  getAddress?: () => Promise<unknown>;
+  signTransaction?: (
+    xdr: string,
+    opts?: { network?: string; networkPassphrase?: string; address?: string },
+  ) => Promise<unknown>;
+}
+
+export type FreighterNetworkDetails = {
+  network: string;
+  networkUrl?: string;
+  networkPassphrase?: string;
+  sorobanRpcUrl?: string;
+};
+
+type FreighterTestApi = Partial<{
+  isConnected: () => Promise<{ isConnected: boolean }>;
+  isAllowed: () => Promise<{ isAllowed: boolean }>;
+  setAllowed: () => Promise<{ isAllowed: boolean }>;
+  getAddress: () => Promise<{ address: string }>;
+  getNetworkDetails: () => Promise<FreighterNetworkDetails>;
+  signTransaction: (xdr: string, opts?: { network?: string }) => Promise<{ signedTxXdr: string }>;
+}>;
+
+declare global {
+  interface Window {
+    __STELLARKRAAL_E2E__?: FreighterTestApi & {
+      submitSignedXdr?: (signedXdr: string) => Promise<string> | string;
+    };
+  }
+}
+
+const STORAGE_KEY = "stellarkraal.freighter.publicKey";
+
+function getTestApi(): FreighterTestApi | undefined {
+  if (typeof window === "undefined") return undefined;
+  return window.__STELLARKRAAL_E2E__;
+}
+
+/** True when the Freighter extension (or the E2E test seam) is present. */
+export function isFreighterAvailable(): boolean {
+  if (typeof window === "undefined") return false;
+  if (getTestApi()) return true;
+  const win = window as unknown as { freighter?: unknown; freighterApi?: unknown };
+  return Boolean(win.freighter || win.freighterApi);
+}
+
+export async function isConnected() {
+  const mock = getTestApi();
+  if (mock?.isConnected) return mock.isConnected();
+  const freighter = await loadFreighter();
+  if (!freighter) throw new WalletAdapterError("not-installed", "Freighter wallet extension not detected.");
+  return freighter.isConnected();
+}
+
+export async function isAllowed() {
+  const mock = getTestApi();
+  if (mock?.isAllowed) return mock.isAllowed();
+  const freighter = await loadFreighter();
+  if (!freighter?.isAllowed) return { isAllowed: false };
+  return freighter.isAllowed();
+}
+
+export async function setAllowed() {
+  const mock = getTestApi();
+  if (mock?.setAllowed) return mock.setAllowed();
+  const freighter = await loadFreighter();
+  if (!freighter?.setAllowed) throw new WalletAdapterError("not-installed", "Freighter wallet extension not detected.");
+  return freighter.setAllowed();
+}
+
+export async function getAddress() {
+  const mock = getTestApi();
+  if (mock?.getAddress) return mock.getAddress();
+  const freighter = await loadFreighter();
+  if (!freighter?.getAddress) throw new WalletAdapterError("not-installed", "Freighter wallet extension not detected.");
+  return freighter.getAddress();
+}
+
+export async function getNetworkDetails() {
+  const mock = getTestApi();
+  if (mock?.getNetworkDetails) return mock.getNetworkDetails();
+  const freighter = await loadFreighter();
+  if (!freighter) throw new WalletAdapterError("not-installed", "Freighter wallet extension not detected.");
+  return freighter.getNetworkDetails();
+}
+
+export async function signTransaction(
+  xdr: string,
+  opts?: { network?: string; networkPassphrase?: string; address?: string },
+) {
+  const mock = getTestApi();
+  if (mock?.signTransaction) return mock.signTransaction(xdr, opts);
+  const freighter = await loadFreighter();
+  if (!freighter?.signTransaction) {
+    throw new WalletAdapterError("not-installed", "Freighter wallet extension not detected.");
+  }
+  return freighter.signTransaction(xdr, {
+    networkPassphrase: opts?.networkPassphrase ?? opts?.network,
+    address: opts?.address,
+  });
+}
+
+/**
+ * Detects whether the Freighter browser extension is available.
+ * Returns false in non-browser environments or when the extension is absent.
+ */
+export async function isFreighterInstalled(): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  if (getTestApi()) return true;
+  try {
+    const result = await isConnected();
+    return Boolean((result as { isConnected?: boolean } | null)?.isConnected ?? result);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Opens the Freighter install page in a new tab. Used when the extension is
+ * not detected so users can install it before connecting.
+ */
+export function promptFreighterInstall(): void {
+  if (typeof window === "undefined") return;
+  window.open(FREIGHTER_INSTALL_URL, "_blank", "noopener,noreferrer");
+}
+
+export type FreighterConnection = {
+  publicKey: string;
+  network?: FreighterNetworkDetails;
+};
+
+/**
+ * Requests Freighter permission and retrieves the user's public key.
+ * Throws a WalletAdapterError when the extension is missing or access is denied.
+ */
+export async function connectFreighter(): Promise<FreighterConnection> {
+  const installed = await isFreighterInstalled();
+  if (!installed) {
+    throw new WalletAdapterError(
+      "not-installed",
+      "Freighter wallet extension not detected. Please install Freighter to continue.",
+    );
+  }
+
+  const allowed = await isAllowed();
+  if (!(allowed as { isAllowed?: boolean } | null)?.isAllowed) {
+    const permission = await setAllowed();
+    if (!(permission as { isAllowed?: boolean } | null)?.isAllowed) {
+      throw new WalletAdapterError(
+        "not-allowed",
+        "Freighter access was not granted. Please approve the connection request.",
+      );
+    }
+  }
+
+  const addressResult = await getAddress();
+  const publicKey = (addressResult as { address?: string } | null)?.address;
+  if (!publicKey) {
+    throw new WalletAdapterError("no-address", "Unable to retrieve public key from Freighter.");
+  }
+
+  let network: FreighterNetworkDetails | undefined;
+  try {
+    network = (await getNetworkDetails()) as FreighterNetworkDetails;
+  } catch {
+    network = undefined;
+  }
+
+  persistPublicKey(publicKey);
+  return { publicKey, network };
+}
+
+/**
+ * Clears the persisted wallet state. Callers are responsible for clearing
+ * React context and redirecting unauthenticated users.
+ */
+export function disconnectFreighter(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Ignore storage errors (e.g. private mode).
+  }
+}
+
+/**
+ * Restores a previously connected public key from localStorage so the
+ * connection survives page refreshes.
+ */
+export function getPersistedPublicKey(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function persistPublicKey(publicKey: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, publicKey);
+  } catch {
+    // Ignore storage errors (e.g. private mode).
+  }
 }
 
 let freighterModulePromise: Promise<FreighterApi | null> | null = null;
@@ -243,12 +325,6 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     // fall through to failure
   }
   return false;
-}
-
-function isFreighterAvailable(): boolean {
-  if (typeof window === "undefined") return false;
-  const win = window as unknown as { freighter?: unknown; freighterApi?: unknown };
-  return Boolean(win.freighter || win.freighterApi);
 }
 
 export async function connectWallet(): Promise<WalletConnectionState> {
@@ -323,7 +399,7 @@ export async function connectWallet(): Promise<WalletConnectionState> {
       message: "Wallet connected successfully.",
     };
   } catch (err) {
-    const detail = err instanceof Error ? err.message : "Unknown error";
+    const detail = toWalletAdapterError(err).message;
     return {
       status: "error",
       address: null,

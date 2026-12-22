@@ -136,10 +136,16 @@ export function getContrastPair(background: 'light' | 'dark' = 'light') {
     : { bg: 'bg-brown-700', text: 'text-cream-50' };
 }
 
+// Health factor thresholds in basis points (10 000 = 1.0x)
+export const HEALTH_THRESHOLDS = {
+  safe: 15000,
+  warning: 10000,
+} as const;
+
 // Health factor colors with proper contrast
 export function healthColor(value: number): string {
-  if (value >= 15000) return '#16A34A'; // success.DEFAULT - 4.54:1 on white
-  if (value >= 10000) return '#D97706'; // warning.DEFAULT - 4.52:1 on white
+  if (value >= HEALTH_THRESHOLDS.safe) return '#16A34A'; // success.DEFAULT - 4.54:1 on white
+  if (value >= HEALTH_THRESHOLDS.warning) return '#D97706'; // warning.DEFAULT - 4.52:1 on white
   return '#DC2626'; // error.DEFAULT - 5.25:1 on white
 }
 
@@ -147,8 +153,8 @@ export function healthColor(value: number): string {
 export type HealthTier = 'safe' | 'warning' | 'danger';
 
 export function healthTier(value: number): HealthTier {
-  if (value >= 15000) return 'safe';
-  if (value >= 10000) return 'warning';
+  if (value >= HEALTH_THRESHOLDS.safe) return 'safe';
+  if (value >= HEALTH_THRESHOLDS.warning) return 'warning';
   return 'danger';
 }
 
@@ -163,6 +169,19 @@ export const HEALTH_TIER_LABEL: Record<HealthTier, string> = {
   warning: 'Warning',
   danger: 'Danger',
 };
+
+// Theme-aware health colours. The light values are the existing tokens
+// (>= 4.5:1 on white); the dark values are the lighter semantic tokens used
+// against the dark surface (#2a1b0b) so contrast stays >= 4.5:1 in both themes.
+export const HEALTH_TIER_COLOR: Record<HealthTier, { light: string; dark: string }> = {
+  safe: { light: '#16A34A', dark: '#4ade80' },
+  warning: { light: '#D97706', dark: '#fbd049' },
+  danger: { light: '#DC2626', dark: '#f87171' },
+};
+
+export function healthTierColor(value: number, theme: 'light' | 'dark' = 'light'): string {
+  return HEALTH_TIER_COLOR[healthTier(value)][theme];
+}
 
 // ── Loading state tokens (#1091) ─────────────────────────────────────────────
 //

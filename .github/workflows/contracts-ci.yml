@@ -3,8 +3,14 @@ name: Contracts CI
 on:
   push:
     branches: [main]
+    paths:
+      - 'contracts/**'
+      - '.github/workflows/contracts-ci.yml'
   pull_request:
     branches: [main]
+    # Path filtering is applied by the `changes` job below (instead of a
+    # workflow-level `paths` filter) so the required `Contracts CI Gate` job
+    # always runs and reports a status, even when no contract files changed.
 
 # Concurrency (issue #1502): group runs by branch/ref so a new push
 # cancels stale, in-progress runs on the same branch (PRs and feature
@@ -14,12 +20,36 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      # Pushes only trigger this workflow when `paths` matched, so they always
+      # need the contract jobs. Pull requests always run the workflow and use
+      # dorny/paths-filter to decide whether contract jobs are needed.
+      changed: ${{ github.event_name != 'pull_request' || steps.filter.outputs.contracts == 'true' }}
+    steps:
+      - name: Filter changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v4
+        with:
+          filters: |
+            contracts:
+              - 'contracts/**'
+              - '.github/workflows/contracts-ci.yml'
+
   contracts:
     name: Soroban Contract Tests
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: actions-rs/toolchain@v1
@@ -31,10 +61,49 @@ jobs:
       - name: Add wasm32 target
         run: rustup target add wasm32-unknown-unknown
 
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The Soroban contracts workspace is rooted at contracts/, so its
+          # registry, git dependencies, and target/ directory live there.
+          workspaces: "contracts -> target"
+          shared-key: soroban-contracts
+          cache-on-failure: true
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo deny check
+        run: cargo deny check
+
+      - name: Run cargo clippy with -D warnings (stellarkraal)
+        run: |
+          cargo clippy \
+            --manifest-path contracts/stellarkraal/Cargo.toml \
+            --all-targets \
+            -- -D warnings
+
+      - name: Run cargo clippy with -D warnings (lottery)
+        run: |
+          cargo clippy \
+            --manifest-path contracts/lottery/Cargo.toml \
+            --all-targets \
+            -- -D warnings
+
       - name: Run Soroban contract tests (stellarkraal)
         run: |
           cargo test --manifest-path contracts/stellarkraal/Cargo.toml
           echo "stellarkraal contract tests passed"
+
+      - name: Run health factor monotonicity proptests (issue #1647)
+        run: |
+          cargo test --manifest-path contracts/stellarkraal/Cargo.toml \
+            prop_health_factor_decreases_as_debt_rises
+          cargo test --manifest-path contracts/stellarkraal/Cargo.toml \
+            prop_health_factor_increases_as_collateral_rises
+          echo "health factor monotonicity proptests passed"
 
       - name: Run Soroban contract tests (lottery)
         run: |
@@ -55,15 +124,117 @@ jobs:
             --target wasm32-unknown-unknown \
             --release
 
-      - name: Check WASM size (100 kB limit)
+      - name: Check WASM size
+        env:
+          # Maximum allowed optimized WASM size per contract, in bytes (100 kB).
+          WASM_SIZE_LIMIT: 102400
         run: |
-          for WASM in $(find target/wasm32-unknown-unknown/release -name "*.wasm" -not -name "*.d"); do
+          LIMIT="${WASM_SIZE_LIMIT:-102400}"
+          echo "| WASM artifact | Size (bytes) | Limit (bytes) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          FOUND=0
+          FAILED=0
+          for WASM in $(find contracts -path "*/target/wasm32-unknown-unknown/release/*.wasm" -not -name "*.d"); do
+            FOUND=1
             SIZE=$(wc -c < "$WASM")
-            LIMIT=102400
             echo "WASM size: ${SIZE} bytes — ${WASM} (limit: ${LIMIT} bytes)"
+            echo "| ${WASM} | ${SIZE} | ${LIMIT} |" >> "$GITHUB_STEP_SUMMARY"
             if [ "$SIZE" -gt "$LIMIT" ]; then
-              echo "::error file=${WASM}::WASM binary exceeds 100 kB limit (${SIZE} bytes > ${LIMIT} bytes)"
-              exit 1
+              echo "::error file=${WASM}::WASM binary exceeds size limit (${SIZE} bytes > ${LIMIT} bytes)"
+              FAILED=1
             fi
           done
+          if [ "$FOUND" -eq 0 ]; then
+            echo "::error::No release WASM artifacts found under contracts/*/target/wasm32-unknown-unknown/release"
+            exit 1
+          fi
+          if [ "$FAILED" -ne 0 ]; then
+            echo "WASM size check failed"
+            exit 1
+          fi
           echo "All WASM size checks passed"
+
+  fuzz:
+    name: Fuzz Soroban Contracts
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "contracts -> target"
+          shared-key: soroban-contracts-fuzz
+          cache-on-failure: true
+
+      - name: Install nightly Rust (fuzz)
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache cargo-fuzz binary
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-bin-${{ runner.os }}
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked || true
+
+      - name: Fuzz interest_rate (60s)
+        working-directory: contracts/stellarkraal
+        run: cargo +nightly fuzz run interest_rate -- -max_total_time=60
+
+      - name: Upload fuzz crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts-contracts-ci
+          path: contracts/stellarkraal/fuzz/artifacts/
+          if-no-files-found: ignore
+
+  gate:
+    name: Contracts CI Gate
+    if: always()
+    needs: [changes, contracts, fuzz]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify contracts CI result
+        env:
+          CHANGED: ${{ needs.changes.outputs.changed }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CONTRACTS_RESULT: ${{ needs.contracts.result }}
+          FUZZ_RESULT: ${{ needs.fuzz.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$CHANGES_RESULT" != "success" ]]; then
+            echo "::error::Change detection job failed ($CHANGES_RESULT)"
+            exit 1
+          fi
+
+          if [[ "$CHANGED" == "true" ]]; then
+            if [[ "$CONTRACTS_RESULT" != "success" ]]; then
+              echo "::error::Contracts job did not succeed (result: $CONTRACTS_RESULT)"
+              exit 1
+            fi
+            if [[ "$FUZZ_RESULT" != "success" ]]; then
+              echo "::error::Fuzz job did not succeed (result: $FUZZ_RESULT)"
+              exit 1
+            fi
+            echo "Contracts CI passed."
+          elif [[ "$CONTRACTS_RESULT" == "failure" || "$CONTRACTS_RESULT" == "cancelled" ]]; then
+            echo "::error::Contracts job $CONTRACTS_RESULT unexpectedly"
+            exit 1
+          elif [[ "$FUZZ_RESULT" == "failure" || "$FUZZ_RESULT" == "cancelled" ]]; then
+            echo "::error::Fuzz job $FUZZ_RESULT unexpectedly"
+            exit 1
+          else
+            echo "No contract-related paths changed; contracts CI job skipped."
+          fi

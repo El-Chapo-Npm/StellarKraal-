@@ -38,6 +38,8 @@ import {
   setOriginationFeeBps,
   getProfile,
   updateProfile,
+  anonymizeProfile,
+  countActiveLoansForBorrower,
   type TransactionType,
   type CollateralStatus,
   type TransactionStatus,
@@ -64,6 +66,8 @@ import { auditMiddleware, redact, auditLogger } from './middleware/audit';
 import { registerSignalHandlers } from './utils/gracefulShutdown';
 import { requestDrainingMiddleware } from './middleware/requestDraining';
 import { shutdownGuardMiddleware } from './middleware/shutdownGuard';
+import { tracingMiddleware } from './middleware/tracing';
+import { initTracing, shutdownTracing } from './utils/tracing';
 import { authRouter, jwtMiddleware } from './middleware/auth';
 import { timeoutMiddleware } from './middleware/timeout';
 import {
@@ -83,7 +87,12 @@ import multer from 'multer';
 import { z } from 'zod';
 import { globalLimiter, authLimiter, readLimiter, writeLimiter, walletLimiter } from './middleware/rateLimit';
 import { asyncHandler } from './utils/asyncHandler';
-import { validate } from './middleware/validate';
+import { validate, ValidatedRequest } from './middleware/validate';
+import {
+  registerWebhookSchema,
+  appraiseCollateralSchema,
+  repayLoanByIdSchema,
+} from './validators/requestSchemas';
 import { stellarPublicKeySchema } from './validators/stellar';
 import {
   createCollateralSchema,
@@ -102,13 +111,14 @@ import {
   evaluateHealthFactors,
 } from './jobs/healthFactorJob';
 import { scheduleRepaymentReminderJob } from './jobs/repaymentReminderJob';
+import { scheduleDataRetentionJob } from './jobs/dataRetentionJob';
 import { compressionMiddleware } from './middleware/compression';
 import { sanitizeInput } from './middleware/sanitize';
 import { apiKeyRouter } from './middleware/apiKey';
 import { deduplicationMiddleware } from './middleware/deduplication';
 import { v2Router } from './routes/v2';
 import { createGraphQLMiddleware } from './graphql/server';
-import { registry, httpActiveConnections, httpRequestDurationSeconds, httpRequestsTotal, updateActiveLoansGauge, updateStellarkraalActiveLoansGauge } from './metrics';
+import { registry, httpActiveConnections, httpRequestDurationSeconds, httpRequestsTotal, updateActiveLoansGauge, updateStellarkraalActiveLoansGauge, updatePortfolioHealthMetrics } from './metrics';
 import { fireAlert } from './utils/alerting';
 import { rules } from './utils/alertRules';
 import { healthRouter } from './routes/health';
@@ -144,7 +154,11 @@ const startTime = Date.now();
 
 const app = express();
 
+// OpenTelemetry tracing (no-op unless OTEL_EXPORTER_OTLP_ENDPOINT is set)
+initTracing();
+
 // Startup warning for CORS misconfiguration
+app.use(tracingMiddleware);
 app.use(helmetMiddleware);
 app.use(requestIdMiddleware);
 app.use(corsMiddleware);
@@ -220,6 +234,7 @@ app.get('/metrics', metricsAuthMiddleware, async (_req: Request, res: Response) 
     const activeLoans = listActiveLoans();
     updateActiveLoansGauge(activeLoans);
     updateStellarkraalActiveLoansGauge(activeLoans);
+    updatePortfolioHealthMetrics(listCollateral({ limit: 100 }).data, activeLoans);
     res.set('Content-Type', registry.contentType);
     res.end(await registry.metrics());
   } catch (err) {
@@ -354,6 +369,8 @@ const loanRequestSchema = z.object({
   collateral_id: z.number().int().nonnegative(),
   amount: z.number().int().positive(),
   min_disbursement: z.number().int().positive().optional(),
+  // Optional appraisal used to seed the appraisal cache on a cache miss.
+  appraised_value: z.number().positive().optional(),
 });
 
 const loanRepaySchema = z.object({
@@ -492,21 +509,9 @@ const CONTRACT_TIMEOUT_MS = parseInt(config.TIMEOUT_CONTRACT_MS, 10);
 app.post(
   '/api/collateral/register',
   timeoutMiddleware(CONTRACT_TIMEOUT_MS),
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = registerCollateralSchema.safeParse(req.body);
-
-    if (!validation.success) {
-      logger.warn('Validation failed for collateral registration', {
-        requestId: req.requestId,
-        errors: validation.error.issues,
-      });
-      return res.status(400).json({
-        error: 'Validation failed',
-        details: validation.error.issues,
-      });
-    }
-
-    const { owner, animal_type, count, appraised_value } = validation.data;
+  validate(registerCollateralSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof registerCollateralSchema>, res: Response) => {
+    const { owner, animal_type, count, appraised_value } = req.body;
     logger.debug('Building collateral registration transaction', {
       requestId: req.requestId,
       owner,
@@ -533,27 +538,15 @@ app.post(
   '/api/loan/request',
   walletLimiter,
   timeoutMiddleware(CONTRACT_TIMEOUT_MS),
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = loanRequestSchema.safeParse(req.body);
-
-    if (!validation.success) {
-      logger.warn('Validation failed for loan request', {
-        requestId: req.requestId,
-        errors: validation.error.issues,
-      });
-      return res.status(400).json({
-        error: 'Validation failed',
-        details: validation.error.issues,
-      });
-    }
-
-    const { borrower, collateral_id, amount, min_disbursement } = validation.data;
+  validate(loanRequestSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof loanRequestSchema>, res: Response) => {
+    const { borrower, collateral_id, amount, min_disbursement } = req.body;
     const cacheKey = String(collateral_id);
     const cached = getAppraisal(cacheKey);
 
     if (!cached) {
       // No cached value — fetch appraised_value from request body and cache it
-      const appraised_value: number | undefined = req.body.appraised_value;
+      const appraised_value = req.body.appraised_value;
       if (appraised_value !== undefined) {
         setAppraisal(cacheKey, appraised_value);
       }
@@ -625,12 +618,9 @@ const loanLiquidateSchema = z.object({
 app.post(
   '/api/loan/liquidate',
   timeoutMiddleware(CONTRACT_TIMEOUT_MS),
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = loanLiquidateSchema.safeParse(req.body);
-    if (!validation.success) {
-      return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
-    }
-    const { borrower, loan_id, amount } = validation.data;
+  validate(loanLiquidateSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof loanLiquidateSchema>, res: Response) => {
+    const { borrower, loan_id, amount } = req.body;
     const xdrTx = await buildContractTx(borrower, 'liquidate_loan', [
       new Address(borrower).toScVal(),
       nativeToScVal(BigInt(loan_id), { type: 'u64' }),
@@ -649,16 +639,9 @@ app.post(
 // POST /api/loan/repayment-preview
 app.post(
   '/api/loan/repayment-preview',
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = loanRepaymentPreviewSchema.safeParse(req.body);
-    if (!validation.success) {
-      return res.status(400).json({
-        error: 'Validation failed',
-        details: validation.error.issues,
-      });
-    }
-
-    const { loan_id, amount } = validation.data;
+  validate(loanRepaymentPreviewSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof loanRepaymentPreviewSchema>, res: Response) => {
+    const { loan_id, amount } = req.body;
     const contract = new Contract(CONTRACT_ID);
     const account = await rpcClient.getAccount(
       'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN'
@@ -730,13 +713,9 @@ const pendingPledges = new Set<string>();
 app.post(
   '/api/loan/create',
   timeoutMiddleware(CONTRACT_TIMEOUT_MS),
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = createLoanSchema.safeParse(req.body);
-    if (!validation.success) {
-      return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
-    }
-
-    const { borrowerAddress, collateralId, requestedAmount } = validation.data;
+  validate(createLoanSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof createLoanSchema>, res: Response) => {
+    const { borrowerAddress, collateralId, requestedAmount } = req.body;
 
     // ── Ownership & pledge validation (runs atomically before the async RPC call) ──
 
@@ -971,21 +950,9 @@ app.get('/api/health/:loanId', readLimiter, async (req: Request, res: Response, 
 app.post(
   '/api/loan/repayment-preview',
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = loanRepaymentPreviewSchema.safeParse(req.body);
-
-    if (!validation.success) {
-      logger.warn('Validation failed for loan repayment preview', {
-        requestId: req.requestId,
-        errors: validation.error.issues,
-      });
-      return res.status(400).json({
-        error: 'Validation failed',
-        details: validation.error.issues,
-      });
-    }
-
-    const { loan_id, amount } = validation.data;
+  validate(loanRepaymentPreviewSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof loanRepaymentPreviewSchema>, res: Response) => {
+    const { loan_id, amount } = req.body;
 
     // Fetch loan details from contract (simulated)
     const contract = new Contract(CONTRACT_ID);
@@ -1065,11 +1032,9 @@ app.post(
 app.post(
   '/api/webhooks',
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
-  (req: Request, res: Response) => {
+  validate(registerWebhookSchema, { errorShape: 'issues' }),
+  (req: ValidatedRequest<typeof registerWebhookSchema>, res: Response) => {
     const { url } = req.body;
-    if (!url || typeof url !== 'string') {
-      return res.status(400).json({ error: 'url is required' });
-    }
     try {
       const reg = registerWebhook(url);
       res.status(201).json(reg);
@@ -1632,18 +1597,9 @@ app.get(
 app.put(
   '/api/v1/collateral/:id/appraise',
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
-  asyncHandler(async (req: Request, res: Response) => {
+  validate(appraiseCollateralSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof appraiseCollateralSchema>, res: Response) => {
     const { appraised_value, appraiserNote } = req.body;
-    if (
-      typeof appraised_value !== 'number' ||
-      !Number.isInteger(appraised_value) ||
-      appraised_value <= 0
-    ) {
-      return res.status(400).json({ error: 'appraised_value must be a positive integer' });
-    }
-    if (appraiserNote !== undefined && typeof appraiserNote !== 'string') {
-      return res.status(400).json({ error: 'appraiserNote must be a string' });
-    }
     const record = getCollateral(req.params.id as string);
     if (!record) return res.status(404).json({ error: 'Record not found' });
     record.appraised_value = appraised_value;
@@ -1884,16 +1840,9 @@ const loanEstimateSchema = z.object({
  */
 app.post(
   '/api/v1/loans/estimate',
-  asyncHandler(async (req: Request, res: Response) => {
-    const validation = loanEstimateSchema.safeParse(req.body);
-    if (!validation.success) {
-      return res.status(400).json({
-        error: 'Validation failed',
-        details: validation.error.issues,
-      });
-    }
-
-    const { principal } = validation.data;
+  validate(loanEstimateSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof loanEstimateSchema>, res: Response) => {
+    const { principal } = req.body;
 
     if (principal < ONE_XLM_STROOPS) {
       return res.status(400).json({
@@ -2160,15 +2109,9 @@ app.put(
   '/api/loans/:id/repay',
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
   writeLimiter,
-  asyncHandler(async (req: Request, res: Response) => {
-    const { amount, transactionHash } = req.body as { amount?: unknown; transactionHash?: unknown };
-
-    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
-      return res.status(400).json({ error: 'amount must be a positive number' });
-    }
-    if (typeof transactionHash !== 'string' || !transactionHash) {
-      return res.status(400).json({ error: 'transactionHash is required' });
-    }
+  validate(repayLoanByIdSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof repayLoanByIdSchema>, res: Response) => {
+    const { amount, transactionHash } = req.body;
 
     const loan = getLoan(req.params.id as string);
     if (!loan) return res.status(404).json({ error: 'Loan not found' });
@@ -2461,6 +2404,56 @@ app.patch(
   })
 );
 
+/**
+ * DELETE /api/v1/profile
+ *
+ * Anonymize the authenticated user's off-chain PII while retaining on-chain
+ * references (wallet address, loans, collateral). Blocked while active loans
+ * exist. Writes an audit entry on success.
+ */
+app.delete(
+  '/api/v1/profile',
+  timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
+  asyncHandler(async (req: Request, res: Response) => {
+    const user = (req as any).user as { publicKey?: string } | undefined;
+    if (!user?.publicKey) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    const activeLoans = countActiveLoansForBorrower(user.publicKey);
+    if (activeLoans > 0) {
+      return res.status(409).json({
+        error: 'Active loans exist',
+        message: 'Account cannot be anonymized while active loans exist',
+        activeLoans,
+      });
+    }
+
+    const anonymized = anonymizeProfile(user.publicKey);
+    if (!anonymized) {
+      return res
+        .status(404)
+        .json({ error: 'Not found', message: 'No profile exists for this user yet' });
+    }
+
+    insertAuditEntry({
+      userId: user.publicKey,
+      action: 'profile.anonymize',
+      resource: 'profile',
+      resourceId: user.publicKey,
+      requestBody: redact({ anonymized: true }),
+      ip: req.ip,
+    });
+
+    auditLogger.info('profile.anonymize', {
+      requestId: (req as any).requestId,
+      userId: user.publicKey,
+    });
+
+    res.json(anonymized);
+  })
+);
+
 // ── error handler ─────────────────────────────────────────────────────────────
 app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
   if (res.headersSent) return;
@@ -2487,6 +2480,7 @@ app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
 
 const healthFactorTask = scheduleHealthFactorJob();
 scheduleRepaymentReminderJob();
+scheduleDataRetentionJob();
 
 // ── Graceful Shutdown ─────────────────────────────────────────────────────────
 
@@ -2508,6 +2502,7 @@ if (process.env.NODE_ENV !== 'test') {
   registerSignalHandlers(httpServer, {
     shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS,
     healthFactorTask,
+    onShutdownComplete: shutdownTracing,
   });
 }
 

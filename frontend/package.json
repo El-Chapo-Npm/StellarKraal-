@@ -6,9 +6,11 @@
     "dev": "next dev",
     "build": "next build",
     "analyze": "ANALYZE=true next build",
+    "bundle-size": "node scripts/check-bundle-size.js",
     "start": "next start",
     "lint": "eslint src --ext .ts,.tsx --max-warnings 0",
     "lint:i18n": "node scripts/validate-i18n.js",
+    "lint:case": "node scripts/check-case-collisions.js",
     "test": "jest --passWithNoTests",
     "test:coverage": "jest --coverage --passWithNoTests",
     "test:contrast": "node ./scripts/contrast-audit.js",
@@ -17,11 +19,13 @@
     "test:visual": "playwright test -c playwright.visual.config.ts",
     "test:visual:update": "playwright test -c playwright.visual.config.ts --update-snapshots",
     "type-check": "tsc --noEmit",
+    "openapi:generate": "openapi-typescript ../backend/openapi.json -o src/lib/api/types.ts",
+    "openapi:check": "openapi-typescript ../backend/openapi.json -o src/lib/api/types.ts && git diff --exit-code src/lib/api/types.ts",
     "lint:fix": "eslint src --ext .ts,.tsx --fix",
     "format": "prettier --write src",
     "format:check": "prettier --check src",
     "storybook": "storybook dev -p 6006",
-    "build-storybook": "storybook build"
+    "build-storybook": "storybook build --disable-telemetry"
   },
   "dependencies": {
     "@reduxjs/toolkit": "^2.0.1",
@@ -60,6 +64,7 @@
     "@types/react-dom": "^19.3.0",
     "@typescript-eslint/eslint-plugin": "^8.70.0",
     "@typescript-eslint/parser": "^8.65.0",
+    "ajv": "^8.17.1",
     "autoprefixer": "^10.6.1",
     "eslint": "^10.11.0",
     "eslint-config-next": "16.3.5",
@@ -68,12 +73,14 @@
     "jest": "^30.5.2",
     "jest-axe": "^11.0.0",
     "jest-environment-jsdom": "^30.5.2",
+    "openapi-typescript": "^7.4.4",
     "postcss": "^8.5.28",
     "prettier": "^3.9.8",
     "storybook": "^8.4.7",
     "tailwindcss": "^4.3.1",
     "ts-jest": "^29.4.12",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "webpack": "^5.96.1"
   },
   "jest": {
     "testEnvironment": "jsdom",
@@ -111,7 +118,11 @@
       "!src/app/layout.tsx",
       "!src/app/page.tsx"
     ],
-    "coverageReporters": ["text-summary", "lcov", "json-summary"],
+    "coverageReporters": [
+      "text-summary",
+      "lcov",
+      "json-summary"
+    ],
     "coverageThreshold": {
       "global": {
         "lines": 70,

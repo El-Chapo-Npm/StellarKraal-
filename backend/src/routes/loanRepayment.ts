@@ -6,6 +6,8 @@ import { writeLimiter } from '../middleware/rateLimit';
 import { timeoutMiddleware } from '../middleware/timeout';
 import { idempotencyMiddleware } from '../middleware/idempotency';
 import { asyncHandler } from '../utils/asyncHandler';
+import { validate, ValidatedRequest } from '../middleware/validate';
+import { submitRepaymentSchema } from '../validators/requestSchemas';
 import { submitLoanRepayment } from '../services/repaymentService';
 
 export const loanRepaymentRouter = Router();
@@ -76,12 +78,9 @@ loanRepaymentRouter.post(
   auditMiddleware,
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
   writeLimiter,
-  idempotencyMiddleware({ required: true }),
-  asyncHandler(async (req: Request, res: Response) => {
-    const signedXdr = req.body.signedXdr;
-    if (!signedXdr || typeof signedXdr !== 'string') {
-      return res.status(400).json({ error: 'signedXdr is required and must be a string' });
-    }
+  validate(submitRepaymentSchema, { errorShape: 'issues' }),
+  asyncHandler(async (req: ValidatedRequest<typeof submitRepaymentSchema>, res: Response) => {
+    const { signedXdr } = req.body;
 
     let tx: Transaction;
     try {

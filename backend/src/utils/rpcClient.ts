@@ -6,6 +6,7 @@ import logger from "./logger";
 import { getCorrelationId } from "./correlationContext";
 import { getAccountFromHorizon, isHorizonConfigured } from "./horizonClient";
 import { timeContractRpc } from "../metrics";
+import { withSpan } from "./tracing";
 
 /**
  * Circuit breaker options:
@@ -32,7 +33,7 @@ const circuitBreakerOptions = {
  * and forwarded as X-Correlation-ID metadata on each RPC call.
  */
 const rpcMethods = {
-  getAccount: async (address: string) => {
+  getAccount: async (address: string, options?: { bypassCache?: boolean }) => {
     const correlationId = getCorrelationId();
     logger.debug("RPC getAccount", { address, correlationId });
 
@@ -48,7 +49,7 @@ const rpcMethods = {
         });
 
         try {
-          return await getAccountFromHorizon(address);
+          return await getAccountFromHorizon(address, options);
         } catch (horizonError) {
           logger.error("Both Soroban RPC and Horizon failed for getAccount", {
             address,
@@ -172,21 +173,32 @@ const getEventsBreaker = new CircuitBreaker(
 /**
  * RPC client with circuit breaker and retry logic
  */
+/**
+ * Wrap an RPC call in a client span and record its duration in the
+ * contract_rpc_duration_seconds histogram.
+ */
+function tracedRpc<T>(method: string, fn: () => Promise<T>): Promise<T> {
+  return withSpan(
+    `rpc ${method}`,
+    { "rpc.system": "soroban", "rpc.method": method },
+    () => timeContractRpc(method, fn)
+  );
+}
+
 export const rpcClient = {
   // Every call is timed into the contract_rpc_duration_seconds histogram.
-  getAccount: (address: string) =>
-    timeContractRpc("getAccount", () => getAccountBreaker.fire(address)),
+  getAccount: (address: string, options?: { bypassCache?: boolean }) =>
+    tracedRpc("getAccount", () => getAccountBreaker.fire(address, options)),
   prepareTransaction: (tx: any) =>
-    timeContractRpc("prepareTransaction", () => prepareTransactionBreaker.fire(tx)),
+    tracedRpc("prepareTransaction", () => prepareTransactionBreaker.fire(tx)),
   simulateTransaction: (tx: any) =>
-    timeContractRpc("simulateTransaction", () => simulateTransactionBreaker.fire(tx)),
-  getHealth: () => timeContractRpc("getHealth", () => getHealthBreaker.fire()),
+    tracedRpc("simulateTransaction", () => simulateTransactionBreaker.fire(tx)),
+  getHealth: () => tracedRpc("getHealth", () => getHealthBreaker.fire()),
   getTransaction: (hash: string) =>
-    timeContractRpc("getTransaction", () => getTransactionBreaker.fire(hash)),
+    tracedRpc("getTransaction", () => getTransactionBreaker.fire(hash)),
   sendTransaction: (tx: any) =>
-    timeContractRpc("sendTransaction", () => sendTransactionBreaker.fire(tx)),
-  getEvents: (request: any) =>
-    timeContractRpc("getEvents", () => getEventsBreaker.fire(request)),
+    tracedRpc("sendTransaction", () => sendTransactionBreaker.fire(tx)),
+  getEvents: (request: any) => tracedRpc("getEvents", () => getEventsBreaker.fire(request)),
 
   /**
    * Get circuit breaker states for health check.

@@ -1,3 +1,5 @@
+extern crate std;
+
 use super::*;
 use soroban_sdk::{
     symbol_short, vec,
@@ -399,6 +401,20 @@ fn test_request_extension_denied_when_unsafe() {
 }
 
 #[test]
+fn test_request_extension_denied_when_past_due() {
+    let (env, cid, admin, oracle, token, treasury) = setup();
+    init(&env, &cid, &admin, &oracle, &token, &treasury);
+    let client = StellarKraalClient::new(&env, &cid);
+    let borrower = Address::generate(&env);
+    let col_id = client.register_livestock(&borrower, &symbol_short!("cattle"), &2u32, &100_000_000i128);
+    let loan_id = client.request_loan(&borrower, &vec![&env, col_id], &20_000_000i128, &Some(1_000u64));
+    // Advance past the loan's due_ledger deadline.
+    env.ledger().with_mut(|li| li.timestamp += 2_000);
+    let result = client.try_request_extension(&borrower, &loan_id, &500u64);
+    assert_eq!(result, Err(Ok(Error::LoanPastDue)));
+}
+
+#[test]
 fn test_request_loan_within_ltv() {
     let (env, cid, admin, oracle, token, treasury) = setup();
     init(&env, &cid, &admin, &oracle, &token, &treasury);
@@ -756,7 +772,8 @@ fn bench_liquidate_instruction_count() {
     );
     let loan_id = client.request_loan(&borrower, &vec![&env, col], &600_000i128, &None);
     let loan_id = client.request_loan(&borrower, &vec![&env, col], &600_000i128, &None);
-    client.set_liquidation_threshold(&admin, &10u32);
+    client.set_ltv(&admin, &1000u32);
+    client.set_liquidation_threshold(&admin, &1100u32);
 
     env.budget().reset_default();
     client.liquidate(&liquidator, &loan_id, &300_000i128);
@@ -767,6 +784,171 @@ fn bench_liquidate_instruction_count() {
         cost,
         SOROBAN_CPU_LIMIT
     );
+}
+
+// ── storage size budget (issue #1651) ─────────────────────────────────
+//
+// Records `env.budget()` (CPU instructions + memory bytes) for the three
+// state-mutating entry points and fails when any measurement exceeds the
+// stored baseline by more than 10%.
+//
+// Baselines live in `contracts/stellarkraal/budget-baselines.json` and are
+// read at test time. To refresh them after an intentional change, run:
+//   cargo test --manifest-path contracts/stellarkraal/Cargo.toml budget -- --nocapture
+// and copy the printed `BUDGET_BASELINE` lines into the JSON file.
+
+const BUDGET_TOLERANCE_PERCENT: u64 = 10;
+
+/// Asserts `actual` does not exceed `baseline` by more than
+/// `BUDGET_TOLERANCE_PERCENT` percent.
+fn assert_within_budget(entry: &str, metric: &str, actual: u64, baseline: u64) {
+    let ceiling = baseline + (baseline * BUDGET_TOLERANCE_PERCENT) / 100;
+    assert!(
+        actual <= ceiling,
+        "{} {} budget regression: actual {} exceeds baseline {} by more than {}% (ceiling {})",
+        entry,
+        metric,
+        actual,
+        baseline,
+        BUDGET_TOLERANCE_PERCENT,
+        ceiling
+    );
+}
+
+/// Reads a `u64` baseline for `entry`/`metric` out of the stored JSON file.
+fn budget_baseline(entry: &str, metric: &str) -> u64 {
+    let raw = include_str!("../budget-baselines.json");
+    let entry_key = std::format!("\"{}\"", entry);
+    let metric_key = std::format!("\"{}\"", metric);
+
+    let entry_start = raw
+        .find(&entry_key)
+        .unwrap_or_else(|| panic!("missing budget baseline entry `{}`", entry));
+    let tail = &raw[entry_start..];
+    let metric_start = tail
+        .find(&metric_key)
+        .unwrap_or_else(|| panic!("missing budget baseline `{}.{}`", entry, metric));
+    let after_key = &tail[metric_start + metric_key.len()..];
+    let colon = after_key
+        .find(':')
+        .unwrap_or_else(|| panic!("malformed budget baseline `{}.{}`", entry, metric));
+    let value: std::string::String = after_key[colon + 1..]
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    value
+        .parse::<u64>()
+        .unwrap_or_else(|_| panic!("non-numeric budget baseline `{}.{}`", entry, metric))
+}
+
+/// Records `env.budget()` for `request_loan`, `repay_loan` and `liquidate`
+/// and checks each against its stored baseline.
+#[test]
+fn budget_storage_size_baselines() {
+    // ── request_loan ──────────────────────────────────────────────────
+    {
+        let (env, cid, admin, oracle, token, treasury) = setup();
+        init(&env, &cid, &admin, &oracle, &token, &treasury);
+        let client = StellarKraalClient::new(&env, &cid);
+        let borrower = Address::generate(&env);
+        let col = client.register_livestock(
+            &borrower,
+            &symbol_short!("cattle"),
+            &1u32,
+            &1_000_000i128,
+        );
+        let ids = vec![&env, col];
+
+        env.budget().reset_default();
+        client.request_loan(&borrower, &ids, &500_000i128, &None);
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+
+        assert_within_budget(
+            "request_loan",
+            "cpu_instructions",
+            cpu,
+            budget_baseline("request_loan", "cpu_instructions"),
+        );
+        assert_within_budget(
+            "request_loan",
+            "memory_bytes",
+            mem,
+            budget_baseline("request_loan", "memory_bytes"),
+        );
+    }
+
+    // ── repay_loan ────────────────────────────────────────────────────
+    {
+        let (env, cid, admin, oracle, token, treasury) = setup();
+        init(&env, &cid, &admin, &oracle, &token, &treasury);
+        let client = StellarKraalClient::new(&env, &cid);
+        let borrower = Address::generate(&env);
+        let col = client.register_livestock(
+            &borrower,
+            &symbol_short!("cattle"),
+            &1u32,
+            &1_000_000i128,
+        );
+        let loan_id = client.request_loan(&borrower, &vec![&env, col], &600_000i128, &None);
+
+        env.budget().reset_default();
+        client.repay_loan(&borrower, &loan_id, &200_000i128);
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+
+        assert_within_budget(
+            "repay_loan",
+            "cpu_instructions",
+            cpu,
+            budget_baseline("repay_loan", "cpu_instructions"),
+        );
+        assert_within_budget(
+            "repay_loan",
+            "memory_bytes",
+            mem,
+            budget_baseline("repay_loan", "memory_bytes"),
+        );
+    }
+
+    // ── liquidate ─────────────────────────────────────────────────────
+    {
+        let (env, cid, admin, oracle, token, treasury) = setup();
+        init(&env, &cid, &admin, &oracle, &token, &treasury);
+        let client = StellarKraalClient::new(&env, &cid);
+        client.set_liquidation_threshold(&admin, &10_000u32);
+
+        let borrower = Address::generate(&env);
+        let liquidator = Address::generate(&env);
+        let col = client.register_livestock(
+            &borrower,
+            &symbol_short!("cattle"),
+            &1u32,
+            &1_000_000i128,
+        );
+        let loan_id = client.request_loan(&borrower, &vec![&env, col], &600_000i128, &None);
+        client.set_ltv(&admin, &1000u32);
+        client.set_liquidation_threshold(&admin, &1100u32);
+
+        env.budget().reset_default();
+        client.liquidate(&liquidator, &loan_id, &300_000i128);
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+
+        assert_within_budget(
+            "liquidate",
+            "cpu_instructions",
+            cpu,
+            budget_baseline("liquidate", "cpu_instructions"),
+        );
+        assert_within_budget(
+            "liquidate",
+            "memory_bytes",
+            mem,
+            budget_baseline("liquidate", "memory_bytes"),
+        );
+    }
 }
 
 // ── liquidate ─────────────────────────────────────────────────────────
@@ -1945,6 +2127,8 @@ fn test_set_ltv_boundary_high() {
     let (env, cid, admin, oracle, token, treasury) = setup();
     init(&env, &cid, &admin, &oracle, &token, &treasury);
     let client = StellarKraalClient::new(&env, &cid);
+    // LTV must stay strictly below the liquidation threshold (8000 after init).
+    client.set_liquidation_threshold(&admin, &9500u32);
     client.set_ltv(&admin, &9000u32);
 }
 
@@ -1964,6 +2148,50 @@ fn test_set_ltv_above_max_fails() {
     init(&env, &cid, &admin, &oracle, &token, &treasury);
     let client = StellarKraalClient::new(&env, &cid);
     client.set_ltv(&admin, &9001u32);
+}
+
+#[test]
+#[should_panic(expected = "#34")]
+fn test_set_ltv_at_or_above_liquidation_threshold_fails() {
+    let (env, cid, admin, oracle, token, treasury) = setup();
+    init(&env, &cid, &admin, &oracle, &token, &treasury);
+    let client = StellarKraalClient::new(&env, &cid);
+    // liquidation threshold is 8000 bps after init
+    client.set_ltv(&admin, &8000u32);
+}
+
+#[test]
+#[should_panic(expected = "#34")]
+fn test_set_liquidation_threshold_at_or_below_ltv_fails() {
+    let (env, cid, admin, oracle, token, treasury) = setup();
+    init(&env, &cid, &admin, &oracle, &token, &treasury);
+    let client = StellarKraalClient::new(&env, &cid);
+    // ltv is 6000 bps after init
+    client.set_liquidation_threshold(&admin, &6000u32);
+}
+
+#[test]
+fn test_risk_params_update_ltv_then_threshold_ok() {
+    let (env, cid, admin, oracle, token, treasury) = setup();
+    init(&env, &cid, &admin, &oracle, &token, &treasury);
+    let client = StellarKraalClient::new(&env, &cid);
+    // Lower LTV first, then lower the threshold above the new LTV.
+    client.set_ltv(&admin, &5000u32);
+    client.set_liquidation_threshold(&admin, &7000u32);
+    assert_eq!(client.get_ltv(), 5000u32);
+    assert_eq!(client.get_liquidation_threshold(), 7000u32);
+}
+
+#[test]
+fn test_risk_params_update_threshold_then_ltv_ok() {
+    let (env, cid, admin, oracle, token, treasury) = setup();
+    init(&env, &cid, &admin, &oracle, &token, &treasury);
+    let client = StellarKraalClient::new(&env, &cid);
+    // Raise the threshold first, then raise LTV below it.
+    client.set_liquidation_threshold(&admin, &9000u32);
+    client.set_ltv(&admin, &8000u32);
+    assert_eq!(client.get_ltv(), 8000u32);
+    assert_eq!(client.get_liquidation_threshold(), 9000u32);
 }
 
 #[test]
@@ -2067,6 +2295,38 @@ proptest! {
         assert_eq!(loan.collateral_ids.get(0).unwrap(), col_id);
         assert_eq!(loan.total_collateral_value, val);
         assert_eq!(loan.outstanding, loan.principal);
+    }
+
+    // ── health factor monotonicity (issue #1647) ──────────────────────
+
+    #[test]
+    fn prop_health_factor_decreases_as_debt_rises(
+        collateral in 1..1_000_000i128,
+        debt_a in 1..1_000_000i128,
+        debt_delta in 1..1_000_000i128,
+        threshold_bps in 1..10_000u32,
+    ) {
+        let debt_b = debt_a + debt_delta;
+        let hf_a = compute_health_factor(collateral, threshold_bps, debt_a);
+        let hf_b = compute_health_factor(collateral, threshold_bps, debt_b);
+        if let (Some(a), Some(b)) = (hf_a, hf_b) {
+            prop_assert!(b <= a, "hf must not rise as debt rises: {} -> {}", a, b);
+        }
+    }
+
+    #[test]
+    fn prop_health_factor_increases_as_collateral_rises(
+        collateral_a in 1..1_000_000i128,
+        collateral_delta in 1..1_000_000i128,
+        debt in 1..1_000_000i128,
+        threshold_bps in 1..10_000u32,
+    ) {
+        let collateral_b = collateral_a + collateral_delta;
+        let hf_a = compute_health_factor(collateral_a, threshold_bps, debt);
+        let hf_b = compute_health_factor(collateral_b, threshold_bps, debt);
+        if let (Some(a), Some(b)) = (hf_a, hf_b) {
+            prop_assert!(b >= a, "hf must not fall as collateral rises: {} -> {}", a, b);
+        }
     }
 }
 
@@ -3584,6 +3844,32 @@ fn test_submit_price_non_oracle_rejected() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// ── #1624 TWAP window default ─────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// A freshly initialized contract reports the default TWAP window (in ledgers).
+#[test]
+fn test_get_twap_window_returns_initialized_default() {
+    let (env, cid, admin, oracle, token, treasury) = setup();
+    init(&env, &cid, &admin, &oracle, &token, &treasury);
+    let client = StellarKraalClient::new(&env, &cid);
+
+    assert_eq!(client.get_twap_window(), DEFAULT_TWAP_WINDOW);
+    assert_eq!(DEFAULT_TWAP_WINDOW, 720u64);
+}
+
+/// set_twap_window round-trips through get_twap_window.
+#[test]
+fn test_set_twap_window_round_trip() {
+    let (env, cid, admin, oracle, token, treasury) = setup();
+    init(&env, &cid, &admin, &oracle, &token, &treasury);
+    let client = StellarKraalClient::new(&env, &cid);
+
+    client.set_twap_window(&admin, &1_440u64);
+    assert_eq!(client.get_twap_window(), 1_440u64);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // ── #1046 Liquidation bonus ───────────────────────────────────────────────
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -3819,4 +4105,45 @@ fn test_twap_enforcement_prevents_single_block_borrow_inflation() {
     // But borrowing within the TWAP-clamped capacity succeeds:
     let safe_borrow = client.request_loan(&borrower, &vec![&env, col_id], &5_000_000i128, &None);
     assert!(safe_borrow > 0);
+}
+
+
+// ── Owner collateral pagination (#1633) ──────────────────────────────────
+#[test]
+fn test_collateral_by_owner_pagination() {
+    let (env, cid, admin, oracle, token, treasury) = setup();
+    init(&env, &cid, &admin, &oracle, &token, &treasury);
+    let client = StellarKraalClient::new(&env, &cid);
+    let owner = Address::generate(&env);
+    let other = Address::generate(&env);
+    let animal = symbol_short!("cattle");
+    let empty = client.get_collateral_by_owner(&owner, &0, &10);
+    assert_eq!(empty.len(), 0);
+    let first = client.register_livestock(&owner, &animal, &1, &10000);
+    let second = client.register_livestock(&owner, &animal, &1, &10000);
+    client.register_livestock(&other, &animal, &1, &10000);
+    let page = client.get_collateral_by_owner(&owner, &0, &1);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0), Some(first));
+    let page = client.get_collateral_by_owner(&owner, &1, &1000);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0), Some(second));
+    assert_eq!(client.get_collateral_by_owner(&owner, &2, &10).len(), 0);
+    assert_eq!(client.get_collateral_by_owner(&owner, &0, &0).len(), 0);
+    assert_eq!(client.get_collateral_by_owner(&owner, &u32::MAX, &10).len(), 0);
+    assert_eq!(client.get_collateral_by_owner(&other, &0, &10).len(), 1);
+}
+
+#[test]
+fn test_collateral_by_owner_limit_cap() {
+    let (env, cid, admin, oracle, token, treasury) = setup();
+    init(&env, &cid, &admin, &oracle, &token, &treasury);
+    let client = StellarKraalClient::new(&env, &cid);
+    let owner = Address::generate(&env);
+    let animal = symbol_short!("cattle");
+    for _ in 0..101 {
+        client.register_livestock(&owner, &animal, &1, &10000);
+    }
+    assert_eq!(client.get_collateral_by_owner(&owner, &0, &u32::MAX).len(), 100);
+    assert_eq!(client.get_collateral_by_owner(&owner, &100, &10).len(), 1);
 }
